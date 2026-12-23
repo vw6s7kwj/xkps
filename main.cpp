@@ -2,6 +2,8 @@
 #include <SDL2/SDL_image.h>
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
+#include <orbis/bgft.h>
+#include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
@@ -20,6 +22,8 @@
 static const int PORT = 12800;
 static std::vector<std::string> queue;
 static std::mutex queueLock;
+static std::string manifest;            // ملف وصف التنزيل الذي يقرأه نظام PS4
+static std::mutex manifestLock;
 
 // إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
 static void notify(const char* text) {
@@ -127,7 +131,7 @@ static bool resolve(const std::string& host, in_addr& out) {
 }
 
 // يطلب ترويسة الملف فقط (HEAD) ليعرف الاسم والحجم
-static std::string checkLink(const std::string& url) {
+static std::string checkLink(const std::string& url, long long& size) {
     if (url.compare(0, 8, "https://") == 0) return "https not supported yet";
     if (url.compare(0, 7, "http://") != 0) return "bad link";
     for (unsigned char c : url) if (c <= 32) return "bad link (spaces)";
@@ -170,9 +174,169 @@ static std::string checkLink(const std::string& url) {
     std::string file = path.substr(0, path.find('?'));
     file = decode(file.substr(file.rfind('/') + 1));
     size_t len = low.find("content-length:");
-    std::string mb = len == std::string::npos ? "unknown size"
-        : std::to_string(atoll(low.c_str() + len + 15) / 1048576) + " MB";
+    size = len == std::string::npos ? 0 : atoll(low.c_str() + len + 15);
+    std::string mb = size <= 0 ? "unknown size" : std::to_string(size / 1048576) + " MB";
     return "OK " + file.substr(0, 200) + " - " + mb;
+}
+
+// يقرأ أول 4 كيلوبايت من الملف (ترويسة PKG)
+static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
+    size_t slash = url.find('/', 7);
+    if (slash == std::string::npos) return false;
+    std::string host = url.substr(7, slash - 7), name = host;
+    int port = 80;
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) {
+        port = atoi(host.c_str() + colon + 1);
+        name = host.substr(0, colon);
+    }
+    sockaddr_in a = {};
+    a.sin_family = AF_INET; a.sin_port = htons(port);
+    if (!resolve(name, a.sin_addr)) return false;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    timeval tv = {10, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    std::string req = "GET " + url.substr(slash) + " HTTP/1.1\r\nHost: " + host +
+                      "\r\nRange: bytes=0-4095\r\nConnection: close\r\n\r\n";
+    std::string res;
+    size_t body = std::string::npos;
+    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0 && send(s, req.data(), req.size(), 0) > 0) {
+        char buf[2048];
+        int n;
+        while ((body == std::string::npos || res.size() - body < 4096) && res.size() < 16384 &&
+               (n = recv(s, buf, sizeof(buf), 0)) > 0) {
+            res.append(buf, n);
+            if (body == std::string::npos) {
+                size_t end = res.find("\r\n\r\n");
+                if (end != std::string::npos) body = end + 4;
+            }
+        }
+    }
+    close(s);
+    if (body == std::string::npos || res.size() - body < 4096) return false;
+    memcpy(out, res.data() + body, 4096);
+    return true;
+}
+
+template <typename F>
+static bool symbol(int module, const char* name, F& fn) {
+    void* addr = nullptr;
+    if (sceKernelDlsym(module, name, &addr) != 0 || !addr) return false;
+    fn = reinterpret_cast<F>(addr);
+    return true;
+}
+
+static int loadModule(const char* file) {
+    std::string path = std::string("/system/common/lib/") + file;
+    int h = sceKernelLoadStartModule(path.c_str(), 0, NULL, 0, NULL, NULL);
+    if (h > 0) return h;
+    // داخل الـ sandbox يكون المسار تحت كلمة عشوائية
+    const char* (*word)() = nullptr;
+    if (symbol(0x2001, "sceKernelGetFsSandboxRandomWord", word)) {
+        path = std::string("/") + word() + "/common/lib/" + file;
+        h = sceKernelLoadStartModule(path.c_str(), 0, NULL, 0, NULL, NULL);
+    }
+    return h;
+}
+
+static std::string hexError(const char* step, int code) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "install: %s failed 0x%08X", step, (unsigned)code);
+    return msg;
+}
+
+// يسجّل مهمة تنزيل وتثبيت لدى نظام PS4 (نفس طريقة Remote Package Installer)
+static std::string install(const std::string& url, long long size) {
+    static unsigned char h[4096];
+    if (size <= 0) return "install: unknown size";
+    if (!readPkgHeader(url, h)) return "install: cannot read PKG header";
+    if (memcmp(h, "\x7f" "CNT", 4) != 0) return "install: not a PKG file";
+    int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
+    if (type != 0x1A) return "install: only apps and games (GD) for now";
+    static char contentId[37], title[37];
+    memcpy(contentId, h + 0x40, 36);
+    memcpy(title, contentId, 36);
+    char digest[65];
+    for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
+
+    std::string safeUrl;
+    for (char c : url) {
+        if (c == '"' || c == '\\') return "install: bad characters in link";
+        safeUrl += c;
+    }
+    {
+        std::lock_guard<std::mutex> lock(manifestLock);
+        std::string n = std::to_string(size);
+        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
+                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safeUrl +
+                   "\",\"fileOffset\":0,\"fileSize\":" + n +
+                   ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
+    }
+
+    int util = loadModule("libSceAppInstUtil.sprx");
+    if (util <= 0) return hexError("load AppInstUtil", util);
+    int bgft = loadModule("libSceBgft.sprx");
+    if (bgft <= 0) return hexError("load Bgft", bgft);
+    int users = loadModule("libSceUserService.sprx");
+    if (users <= 0) return hexError("load UserService", users);
+
+    int (*appInit)() = nullptr;
+    int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
+    int (*reg)(OrbisBgftDownloadParam*, int*) = nullptr;
+    int (*start)(int) = nullptr;
+    int (*userInit)(void*) = nullptr;
+    int (*getUser)(int*) = nullptr;
+    if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
+        !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
+        !symbol(bgft, "sceBgftServiceDownloadRegisterTask", reg) ||
+        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) ||
+        !symbol(users, "sceUserServiceInitialize", userInit) ||
+        !symbol(users, "sceUserServiceGetForegroundUser", getUser))
+        return "install: missing system function";
+
+    static bool ready = false;
+    if (!ready) {
+        int ret = appInit();
+        if (ret) return hexError("AppInstUtil init", ret);
+        static OrbisBgftInitParams init;
+        memset(&init, 0, sizeof(init));
+        init.heapSize = 1024 * 1024;
+        init.heap = static_cast<decltype(init.heap)>(calloc(1, 1024 * 1024));
+        ret = bgftInit(&init);
+        if (ret) return hexError("Bgft init", ret);
+        userInit(nullptr);   // قد يكون مهيأ من قبل
+        ready = true;
+    }
+
+    int user = 0;
+    int ret = getUser(&user);
+    if (ret) return hexError("get user", ret);
+
+    static std::string link;
+    link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
+    OrbisBgftDownloadParam params;
+    memset(&params, 0, sizeof(params));
+    params.entitlementType = 5;
+    params.userId = user;
+    params.id = contentId;
+    params.contentUrl = link.c_str();
+    params.contentName = title;
+    params.iconPath = "";
+    params.playgoScenarioId = "0";
+    params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+    params.packageType = "PS4GD";
+    params.packageSubType = "";
+    params.packageSize = size;
+
+    int task = -1;
+    ret = reg(&params, &task);
+    if ((unsigned)ret == 0x80990088u) return "install: already installed";
+    if (ret) return hexError("register", ret);
+    ret = start(task);
+    if (ret) return hexError("start", ret);
+    return "install started - check Notifications";
 }
 
 static void checker() {
@@ -184,7 +348,10 @@ static void checker() {
             if (done < queue.size()) url = queue[done];
         }
         if (url.empty()) { usleep(200000); continue; }
-        notify(checkLink(url).c_str());
+        long long size = 0;
+        std::string result = checkLink(url, size);
+        notify(result.c_str());
+        if (result.compare(0, 3, "OK ") == 0) notify(install(url, size).c_str());
         done++;
     }
 }
@@ -196,10 +363,23 @@ static void serve(int server) {
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     std::string req;
     char buf[1024];
-    while (req.size() < 8192 && req.find("\r\n") == std::string::npos) {
+    while (req.size() < 8192 && req.find("\r\n\r\n") == std::string::npos) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
+    }
+    bool head = req.compare(0, 12, "HEAD /m.json") == 0;
+    if (head || req.compare(0, 11, "GET /m.json") == 0) {
+        std::string out;
+        {
+            std::lock_guard<std::mutex> lock(manifestLock);
+            out = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                  std::to_string(manifest.size()) + "\r\nConnection: close\r\n\r\n";
+            if (!head) out += manifest;
+        }
+        send(c, out.data(), out.size(), 0);
+        close(c);
+        return;
     }
     std::string msg;
     if (req.compare(0, 7, "GET /?u") == 0) {
@@ -242,7 +422,7 @@ int main(int, char**) {
     sceSystemServiceHideSplashScreen();
     notify("2 screen ok");
     IMG_Init(IMG_INIT_PNG);
-    SDL_Surface* img = IMG_Load("/app0/assets/images/logo.png");
+    SDL_Surface* img = SDL_LoadBMP("/app0/assets/images/logo.bmp");
     SDL_Texture* logo = img ? SDL_CreateTextureFromSurface(r, img) : nullptr;
     if (img) SDL_FreeSurface(img);
     if (!logo) notify((std::string("logo error: ") + SDL_GetError()).c_str());
