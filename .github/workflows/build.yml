@@ -9,7 +9,7 @@ jobs:
       - name: Install tools
         run: |
           apt-get update
-          apt-get install -y ca-certificates clang-12 lld-12 make curl jq libicu66 libssl1.1
+          apt-get install -y ca-certificates clang-12 lld-12 make curl jq libicu66 libssl1.1 imagemagick
           ln -sf /usr/bin/clang-12 /usr/local/bin/clang
           ln -sf /usr/bin/clang++-12 /usr/local/bin/clang++
           ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
@@ -40,7 +40,7 @@ jobs:
           cp $GITHUB_WORKSPACE/icon0.png sce_sys/icon0.png
           cp $GITHUB_WORKSPACE/pic1.png sce_sys/pic1.png
           mkdir -p assets/images
-          cp $GITHUB_WORKSPACE/icon0.png assets/images/logo.png
+          convert $GITHUB_WORKSPACE/icon0.png -resize 420x420 -background black -flatten BMP3:assets/images/logo.bmp
           make
           mkdir -p $GITHUB_WORKSPACE/out
           find "$sample" -name '*.pkg' -exec cp {} $GITHUB_WORKSPACE/out/ \;
