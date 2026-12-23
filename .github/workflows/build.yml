@@ -32,6 +32,8 @@ jobs:
           cd "$(dirname "$(find "$sample" -name Makefile | head -1)")"
           sed -i 's/^TITLE *:*=.*/TITLE := XKPS/' Makefile
           sed -i 's/^COMMONFILES.*/COMMONFILES :=/' Makefile
+          sed -i 's/^LIBS[[:space:]]*:*=.*/& -lSceSystemService/' Makefile
+          grep '^LIBS' Makefile
           sed -i 's/^TITLE_ID *:*=.*/TITLE_ID := XKPS00001/' Makefile
           sed -i 's/^CONTENT_ID *:*=.*/CONTENT_ID := IV0000-XKPS00001_00-XKPSAPP000000000/' Makefile
           sed -i 's|sce_sys/icon0.png|sce_sys/icon0.png sce_sys/pic1.png|' Makefile
