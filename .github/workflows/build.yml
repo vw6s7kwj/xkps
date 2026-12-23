@@ -27,4 +27,15 @@ jobs:
           find "$src" -name '*.cpp' -delete
           cp main.cpp "$src/"
           qr=https://raw.githubusercontent.com/nayuki/QR-Code-generator/v1.8.0/cpp
-          curl -sfL $qr/qrcodegen.cpp -o "
+                    curl -sfL $qr/qrcodegen.cpp -o "$src/qrcodegen.cpp"
+          curl -sfL $qr/qrcodegen.hpp -o "$src/qrcodegen.hpp"
+          cd "$(dirname "$(find "$sample" -name Makefile | head -1)")"
+          sed -i 's/^TITLE *:*=.*/TITLE := XKPS/' Makefile
+          make
+          mkdir -p $GITHUB_WORKSPACE/out
+          find "$sample" -name '*.pkg' -exec cp {} $GITHUB_WORKSPACE/out/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkps-pkg
+          path: out/*.pkg
+          if-no-files-found: error
