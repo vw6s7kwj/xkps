@@ -9,7 +9,10 @@ jobs:
       - name: Install tools
         run: |
           apt-get update
-          apt-get install -y ca-certificates clang lld make curl jq libicu66 libssl1.1
+          apt-get install -y ca-certificates clang-12 lld-12 make curl jq libicu66 libssl1.1
+          ln -sf /usr/bin/clang-12 /usr/local/bin/clang
+          ln -sf /usr/bin/clang++-12 /usr/local/bin/clang++
+          ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
       - name: Build
         shell: bash
         run: |
@@ -24,15 +27,4 @@ jobs:
           find "$src" -name '*.cpp' -delete
           cp main.cpp "$src/"
           qr=https://raw.githubusercontent.com/nayuki/QR-Code-generator/v1.8.0/cpp
-          curl -sfL $qr/qrcodegen.cpp -o "$src/qrcodegen.cpp"
-          curl -sfL $qr/qrcodegen.hpp -o "$src/qrcodegen.hpp"
-          cd "$(dirname "$(find "$sample" -name Makefile | head -1)")"
-          sed -i 's/^TITLE *:*=.*/TITLE := XKPS/' Makefile
-          make
-          mkdir -p $GITHUB_WORKSPACE/out
-          find "$sample" -name '*.pkg' -exec cp {} $GITHUB_WORKSPACE/out/ \;
-      - uses: actions/upload-artifact@v4
-        with:
-          name: xkps-pkg
-          path: out/*.pkg
-          if-no-files-found: error
+          curl -sfL $qr/qrcodegen.cpp -o "
