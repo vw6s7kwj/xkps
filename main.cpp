@@ -1,5 +1,8 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
+#include <orbis/libkernel.h>
+#include <orbis/SystemService.h>
+#include <cstring>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -15,6 +18,23 @@
 static const int PORT = 12800;
 static std::vector<std::string> queue;
 static std::mutex queueLock;
+
+// إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
+static void notify(const char* text) {
+    OrbisNotificationRequest n;
+    memset(&n, 0, sizeof(n));
+    n.targetId = -1;
+    snprintf(n.message, sizeof(n.message), "XKPS: %s", text);
+    sceKernelSendNotificationRequest(0, &n, sizeof(n), 0);
+}
+
+static int fail(const char* step) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "%s failed: %s", step, SDL_GetError());
+    notify(msg);
+    sleep(10);
+    return 1;
+}
 
 static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B) {
     SDL_Rect rc = {x, y, w, h};
@@ -100,22 +120,33 @@ static void serve(int server) {
 
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) return 1;
+    notify("1 start");
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
-    if (!win) return 1;
+    if (!win) return fail("CreateWindow");
     SDL_Renderer* r = SDL_CreateSoftwareRenderer(SDL_GetWindowSurface(win));
-    if (!r) return 1;
+    if (!r) return fail("CreateRenderer");
+
+    // أول فريم ثم إخفاء شاشة البداية، قبل أي شيء آخر
+    box(r, 0, 0, 1920, 1080, 0, 40, 10);
+    SDL_RenderPresent(r);
+    SDL_UpdateWindowSurface(win);
+    sceSystemServiceHideSplashScreen();
+    notify("2 screen ok");
     IMG_Init(IMG_INIT_PNG);
     SDL_Surface* img = IMG_Load("/app0/assets/images/logo.png");
     SDL_Texture* logo = img ? SDL_CreateTextureFromSurface(r, img) : nullptr;
     if (img) SDL_FreeSurface(img);
+
+    notify("3 logo done");
 
     int server = startServer();
     std::string ip = localIp();
     bool online = server >= 0 && !ip.empty();
     // accept() blocks, so the server runs on its own thread
     if (server >= 0) std::thread([server] { for (;;) serve(server); }).detach();
+    notify(online ? "4 network ok" : "4 network failed");
     using qrcodegen::QrCode;
     const std::string link = "http://" + ip + ":" + std::to_string(PORT) + "/";
     const QrCode qr = QrCode::encodeText(link.c_str(), QrCode::Ecc::MEDIUM);
