@@ -3,6 +3,8 @@
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
 #include <cstring>
+#include <cstdlib>
+#include <csignal>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -83,6 +85,110 @@ static std::string decode(const std::string& in) {
     return out;
 }
 
+// استعلام DNS بسيط عبر UDP
+static bool resolve(const std::string& host, in_addr& out) {
+    out.s_addr = inet_addr(host.c_str());
+    if (out.s_addr != INADDR_NONE) return true;
+    std::string q("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+    for (size_t a = 0; a < host.size();) {
+        size_t b = host.find('.', a);
+        if (b == std::string::npos) b = host.size();
+        if (b == a || b - a > 63) return false;
+        q += char(b - a);
+        q += host.substr(a, b - a);
+        a = b + 1;
+    }
+    q.append("\x00\x00\x01\x00\x01", 5);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return false;
+    timeval tv = {5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in dns = {};
+    dns.sin_family = AF_INET; dns.sin_port = htons(53);
+    dns.sin_addr.s_addr = inet_addr("8.8.8.8");
+    unsigned char r[512];
+    int n = -1;
+    if (connect(s, (sockaddr*)&dns, sizeof(dns)) == 0 && send(s, q.data(), q.size(), 0) > 0)
+        n = recv(s, r, sizeof(r), 0);
+    close(s);
+    if (n < (int)q.size() || r[0] != 0x12 || r[1] != 0x34) return false;
+    int i = q.size(), answers = r[6] * 256 + r[7];
+    while (answers-- > 0) {
+        while (i < n && r[i] != 0 && r[i] < 192) i += r[i] + 1;
+        i += (i < n && r[i] >= 192) ? 2 : 1;
+        if (i + 10 > n) break;
+        int type = r[i] * 256 + r[i+1], len = r[i+8] * 256 + r[i+9];
+        i += 10;
+        if (i + len > n) break;
+        if (type == 1 && len == 4) { memcpy(&out.s_addr, r + i, 4); return true; }
+        i += len;
+    }
+    return false;
+}
+
+// يطلب ترويسة الملف فقط (HEAD) ليعرف الاسم والحجم
+static std::string checkLink(const std::string& url) {
+    if (url.compare(0, 8, "https://") == 0) return "https not supported yet";
+    if (url.compare(0, 7, "http://") != 0) return "bad link";
+    for (unsigned char c : url) if (c <= 32) return "bad link (spaces)";
+    size_t slash = url.find('/', 7);
+    std::string host = url.substr(7, slash == std::string::npos ? std::string::npos : slash - 7);
+    std::string path = slash == std::string::npos ? "/" : url.substr(slash);
+    std::string name = host;
+    int port = 80;
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) {
+        port = atoi(host.c_str() + colon + 1);
+        name = host.substr(0, colon);
+    }
+    sockaddr_in a = {};
+    a.sin_family = AF_INET; a.sin_port = htons(port);
+    if (!resolve(name, a.sin_addr)) return "host not found";
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return "socket error";
+    timeval tv = {10, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    std::string res;
+    std::string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host +
+                      "\r\nUser-Agent: XKPS\r\nConnection: close\r\n\r\n";
+    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0 && send(s, req.data(), req.size(), 0) > 0) {
+        char buf[1024];
+        int n;
+        while (res.size() < 8192 && res.find("\r\n\r\n") == std::string::npos &&
+               (n = recv(s, buf, sizeof(buf), 0)) > 0)
+            res.append(buf, n);
+    }
+    close(s);
+    size_t sp = res.find(' ');
+    if (sp == std::string::npos) return "no answer from server";
+    int code = atoi(res.c_str() + sp + 1);
+    if (code != 200) return "server code " + std::to_string(code);
+    std::string low = res;
+    for (char& c : low) if (c >= 'A' && c <= 'Z') c += 32;
+    if (low.find("content-type: text/html") != std::string::npos) return "this is a web page, not a PKG";
+    std::string file = path.substr(0, path.find('?'));
+    file = decode(file.substr(file.rfind('/') + 1));
+    size_t len = low.find("content-length:");
+    std::string mb = len == std::string::npos ? "unknown size"
+        : std::to_string(atoll(low.c_str() + len + 15) / 1048576) + " MB";
+    return "OK " + file.substr(0, 200) + " - " + mb;
+}
+
+static void checker() {
+    size_t done = 0;
+    for (;;) {
+        std::string url;
+        {
+            std::lock_guard<std::mutex> lock(queueLock);
+            if (done < queue.size()) url = queue[done];
+        }
+        if (url.empty()) { usleep(200000); continue; }
+        notify(checkLink(url).c_str());
+        done++;
+    }
+}
+
 static void serve(int server) {
     int c = accept(server, nullptr, nullptr);
     if (c < 0) { usleep(100000); return; }
@@ -120,6 +226,7 @@ static void serve(int server) {
 
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    signal(SIGPIPE, SIG_IGN);
     notify("1 start");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
@@ -138,6 +245,7 @@ int main(int, char**) {
     SDL_Surface* img = IMG_Load("/app0/assets/images/logo.png");
     SDL_Texture* logo = img ? SDL_CreateTextureFromSurface(r, img) : nullptr;
     if (img) SDL_FreeSurface(img);
+    if (!logo) notify((std::string("logo error: ") + SDL_GetError()).c_str());
 
     notify("3 logo done");
 
@@ -147,6 +255,7 @@ int main(int, char**) {
     // accept() blocks, so the server runs on its own thread
     if (server >= 0) std::thread([server] { for (;;) serve(server); }).detach();
     notify(online ? "4 network ok" : "4 network failed");
+    std::thread(checker).detach();
     using qrcodegen::QrCode;
     const std::string link = "http://" + ip + ":" + std::to_string(PORT) + "/";
     const QrCode qr = QrCode::encodeText(link.c_str(), QrCode::Ecc::MEDIUM);
