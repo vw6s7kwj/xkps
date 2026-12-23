@@ -1,0 +1,49 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  pkg:
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y ca-certificates clang-12 lld-12 make curl jq libicu66 libssl1.1
+          ln -sf /usr/bin/clang-12 /usr/local/bin/clang
+          ln -sf /usr/bin/clang++-12 /usr/local/bin/clang++
+          ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
+      - name: Build
+        shell: bash
+        run: |
+          set -e
+          url=$(curl -sfL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | jq -r '[.assets[].browser_download_url | select(endswith(".tar.gz"))][0]')
+          mkdir /tmp/oo && curl -sfL "$url" | tar xz -C /tmp/oo
+          export OO_PS4_TOOLCHAIN=$(dirname "$(find /tmp/oo -type d -name samples | head -1)")
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          chmod -R +x $OO_PS4_TOOLCHAIN/bin/linux
+          sample=$(find $OO_PS4_TOOLCHAIN/samples -maxdepth 1 -iname 'sdl2')
+          src=$(dirname "$(grep -rl --include=*.cpp 'SDL_Init' "$sample" | head -1)")
+          find "$src" -name '*.cpp' -delete
+          cp main.cpp "$src/"
+          qr=https://raw.githubusercontent.com/nayuki/QR-Code-generator/v1.8.0/cpp
+          curl -sfL $qr/qrcodegen.cpp -o "$src/qrcodegen.cpp"
+          curl -sfL $qr/qrcodegen.hpp -o "$src/qrcodegen.hpp"
+          cd "$(dirname "$(find "$sample" -name Makefile | head -1)")"
+          sed -i 's/^TITLE *:*=.*/TITLE := XKPS/' Makefile
+          sed -i 's/^COMMONFILES.*/COMMONFILES :=/' Makefile
+          sed -i 's/^TITLE_ID *:*=.*/TITLE_ID := XKPS00001/' Makefile
+          sed -i 's/^CONTENT_ID *:*=.*/CONTENT_ID := IV0000-XKPS00001_00-XKPSAPP000000000/' Makefile
+          sed -i 's|sce_sys/icon0.png|sce_sys/icon0.png sce_sys/pic1.png|' Makefile
+          cp $GITHUB_WORKSPACE/icon0.png sce_sys/icon0.png
+          cp $GITHUB_WORKSPACE/pic1.png sce_sys/pic1.png
+          mkdir -p assets/images
+          cp $GITHUB_WORKSPACE/icon0.png assets/images/logo.png
+          make
+          mkdir -p $GITHUB_WORKSPACE/out
+          find "$sample" -name '*.pkg' -exec cp {} $GITHUB_WORKSPACE/out/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkps-pkg
+          path: out/*.pkg
+          if-no-files-found: error

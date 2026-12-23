@@ -4,15 +4,17 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
+#include <thread>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "qrcodegen.hpp"
 
 static const int PORT = 12800;
 static std::vector<std::string> queue;
+static std::mutex queueLock;
 
 static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B) {
     SDL_Rect rc = {x, y, w, h};
@@ -41,7 +43,6 @@ static int startServer() {
     sockaddr_in a = {};
     a.sin_family = AF_INET; a.sin_port = htons(PORT);
     if (bind(s, (sockaddr*)&a, sizeof(a)) || listen(s, 4)) { close(s); return -1; }
-    fcntl(s, F_SETFL, O_NONBLOCK);
     return s;
 }
 
@@ -64,8 +65,7 @@ static std::string decode(const std::string& in) {
 
 static void serve(int server) {
     int c = accept(server, nullptr, nullptr);
-    if (c < 0) return;
-    fcntl(c, F_SETFL, 0);
+    if (c < 0) { usleep(100000); return; }
     timeval tv = {1, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     std::string req;
@@ -80,6 +80,7 @@ static void serve(int server) {
         size_t a = req.find('='), b = req.find(' ', 4);
         if (a != std::string::npos && b != std::string::npos && b > a) {
             std::string url = decode(req.substr(a + 1, b - a - 1));
+            std::lock_guard<std::mutex> lock(queueLock);
             if (url.compare(0, 4, "http") == 0 && queue.size() < 8) {
                 queue.push_back(url);
                 msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
@@ -113,6 +114,8 @@ int main(int, char**) {
     int server = startServer();
     std::string ip = localIp();
     bool online = server >= 0 && !ip.empty();
+    // accept() blocks, so the server runs on its own thread
+    if (server >= 0) std::thread([server] { for (;;) serve(server); }).detach();
     using qrcodegen::QrCode;
     const std::string link = "http://" + ip + ":" + std::to_string(PORT) + "/";
     const QrCode qr = QrCode::encodeText(link.c_str(), QrCode::Ecc::MEDIUM);
@@ -122,7 +125,8 @@ int main(int, char**) {
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
-        if (server >= 0) serve(server);
+        size_t count;
+        { std::lock_guard<std::mutex> lock(queueLock); count = queue.size(); }
         Uint32 t = SDL_GetTicks();
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
         for (int i = 0; i < 90; i++) {
@@ -136,7 +140,7 @@ int main(int, char**) {
             SDL_RenderCopy(r, logo, nullptr, &d);
         }
         for (int i = 0; i < 8; i++) {
-            bool used = i < (int)queue.size();
+            bool used = i < (int)count;
             box(r, 140, 500 + i * 65, 860, 48, used ? 0 : 20, used ? 150 : 30, used ? 40 : 22);
         }
         if (online) {
