@@ -46,6 +46,13 @@ static std::atomic<int> gTask(-1);
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
+static std::vector<unsigned char> gIcon;   // صورة icon0.png
+static std::atomic<int> gIconVer(0);
+static void setIcon(const std::vector<unsigned char>& d) {
+    std::lock_guard<std::mutex> lock(nameLock);
+    gIcon = d;
+    gIconVer++;
+}
 static void setName(const std::string& n) {
     std::lock_guard<std::mutex> lock(nameLock);
     gName = n;
@@ -75,23 +82,69 @@ static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B
     SDL_RenderFillRect(r, &rc);
 }
 
-// خط صغير 3x5
+// خط 5x7 مع تنعيم الحواف المائلة
 static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
-    static const char* chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.%/-:";
-    static const unsigned short bits[] = {
-        075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717,
-        025755, 065656, 034443, 065556, 074647, 074644, 034553, 055755, 072227, 011152,
-        055655, 044447, 057755, 065555, 025552, 065644, 025563, 065655, 034216, 072222,
-        055557, 055552, 055775, 055255, 055222, 071247, 000002, 051245, 011244, 000700,
-        002020};
+    static const struct { char ch; unsigned char col[5]; } glyphs[] = {
+        {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
+        {'%', {0x23, 0x13, 0x08, 0x64, 0x62}},
+        {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
+        {'.', {0x00, 0x60, 0x60, 0x00, 0x00}},
+        {'/', {0x20, 0x10, 0x08, 0x04, 0x02}},
+        {':', {0x00, 0x36, 0x36, 0x00, 0x00}},
+        {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}},
+        {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}},
+        {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
+        {'3', {0x21, 0x41, 0x45, 0x4B, 0x31}},
+        {'4', {0x18, 0x14, 0x12, 0x7F, 0x10}},
+        {'5', {0x27, 0x45, 0x45, 0x45, 0x39}},
+        {'6', {0x3C, 0x4A, 0x49, 0x49, 0x30}},
+        {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
+        {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
+        {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
+        {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
+        {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
+        {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
+        {'D', {0x7F, 0x41, 0x41, 0x22, 0x1C}},
+        {'E', {0x7F, 0x49, 0x49, 0x49, 0x41}},
+        {'F', {0x7F, 0x09, 0x09, 0x09, 0x01}},
+        {'G', {0x3E, 0x41, 0x49, 0x49, 0x7A}},
+        {'H', {0x7F, 0x08, 0x08, 0x08, 0x7F}},
+        {'I', {0x00, 0x41, 0x7F, 0x41, 0x00}},
+        {'J', {0x20, 0x40, 0x41, 0x3F, 0x01}},
+        {'K', {0x7F, 0x08, 0x14, 0x22, 0x41}},
+        {'L', {0x7F, 0x40, 0x40, 0x40, 0x40}},
+        {'M', {0x7F, 0x02, 0x0C, 0x02, 0x7F}},
+        {'N', {0x7F, 0x04, 0x08, 0x10, 0x7F}},
+        {'O', {0x3E, 0x41, 0x41, 0x41, 0x3E}},
+        {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
+        {'Q', {0x3E, 0x41, 0x51, 0x21, 0x5E}},
+        {'R', {0x7F, 0x09, 0x19, 0x29, 0x46}},
+        {'S', {0x46, 0x49, 0x49, 0x49, 0x31}},
+        {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
+        {'U', {0x3F, 0x40, 0x40, 0x40, 0x3F}},
+        {'V', {0x1F, 0x20, 0x40, 0x20, 0x1F}},
+        {'W', {0x3F, 0x40, 0x38, 0x40, 0x3F}},
+        {'X', {0x63, 0x14, 0x08, 0x14, 0x63}},
+        {'Y', {0x07, 0x08, 0x70, 0x08, 0x07}},
+        {'Z', {0x61, 0x51, 0x49, 0x45, 0x43}}};
     for (char ch : t) {
         if (ch >= 'a' && ch <= 'z') ch -= 32;
-        const char* p = ch ? strchr(chars, ch) : nullptr;
-        if (p)
-            for (int i = 0; i < 15; i++)
-                if (bits[p - chars] & (1 << (14 - i)))
-                    box(r, x + (i % 3) * px, y + (i / 3) * px, px, px, 255, 255, 255);
-        x += 4 * px;
+        for (const auto& g : glyphs) {
+            if (g.ch != ch) continue;
+            auto on = [&g](int cx, int cy) {
+                return cx >= 0 && cx < 5 && cy >= 0 && cy < 7 && (g.col[cx] >> cy & 1);
+            };
+            for (int cx = 0; cx < 5; cx++)
+                for (int cy = 0; cy < 7; cy++) {
+                    if (!on(cx, cy)) continue;
+                    box(r, x + cx * px, y + cy * px, px, px, 255, 255, 255);
+                    for (int d = -1; d <= 1; d += 2)
+                        if (on(cx + d, cy + 1) && !on(cx + d, cy) && !on(cx, cy + 1))
+                            box(r, x + cx * px + d * px / 2, y + cy * px + px / 2,
+                                px, px, 255, 255, 255);
+                }
+        }
+        x += 6 * px;
     }
 }
 
@@ -283,6 +336,22 @@ static std::string pkgTitle(const std::string& url, const unsigned char* h) {
     return "";
 }
 
+static void loadIcon(const std::string& url, const unsigned char* h) {
+    static unsigned char t[8192];
+    unsigned int count = be32(h + 0x10), table = be32(h + 0x18);
+    if (count == 0 || count > 256) return;
+    if (request(url, 0, nullptr, t, count * 32, table) != "OK") return;
+    for (unsigned int i = 0; i < count; i++) {
+        const unsigned char* e = t + i * 32;
+        if (be32(e) != 0x1200) continue;
+        unsigned int off = be32(e + 16), len = be32(e + 20);
+        if (len == 0 || len > 2 * 1024 * 1024) return;
+        std::vector<unsigned char> d(len);
+        if (request(url, 0, nullptr, d.data(), len, off) == "OK") setIcon(d);
+        return;
+    }
+}
+
 static std::string hexError(const char* step, int code) {
     char msg[128];
     snprintf(msg, sizeof(msg), "install: %s failed 0x%08X", step, (unsigned)code);
@@ -300,6 +369,7 @@ static std::string install(const std::string& url, long long size) {
     if (size <= 0) return "install: unknown size";
     std::string name = pkgTitle(url, h);
     if (!name.empty()) setName(name);
+    loadIcon(url, h);
     int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
     if (type != 0x1A) return "install: only apps and games (GD) for now";
     static char contentId[37], title[37];
@@ -402,6 +472,7 @@ static void checker() {
         std::string file = url.substr(0, url.find('?'));
         setName(decode(file.substr(file.rfind('/') + 1)));
         gTask = -1;
+        setIcon(std::vector<unsigned char>());
         gState = 1;
         std::string result = checkLink(url, size);
         notify(result.c_str());
@@ -504,7 +575,9 @@ int main(int, char**) {
     Uint32 frame = 0, lastPoll = 0;
     int shownTask = -1;
     unsigned long done = 0, total = 0;
-    double speed = 0;
+    double speed = 0, shown = 0;
+    SDL_Texture* icon = nullptr;
+    int iconVer = 0;
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
@@ -522,7 +595,16 @@ int main(int, char**) {
             SDL_RenderCopy(r, logo, nullptr, &d);
         }
         int task = gTask, state = gState;
-        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; lastPoll = now; }
+        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; lastPoll = now; }
+        if (gIconVer != iconVer) {
+            std::lock_guard<std::mutex> lock(nameLock);
+            iconVer = gIconVer;
+            if (icon) { SDL_DestroyTexture(icon); icon = nullptr; }
+            if (!gIcon.empty()) {
+                SDL_Surface* sf = IMG_Load_RW(SDL_RWFromConstMem(gIcon.data(), gIcon.size()), 1);
+                if (sf) { icon = SDL_CreateTextureFromSurface(r, sf); SDL_FreeSurface(sf); }
+            }
+        }
         if (state == 2 && task >= 0 && gProgress && now - lastPoll >= 1000) {
             BgftProgress p;
             memset(&p, 0, sizeof(p));
@@ -547,19 +629,29 @@ int main(int, char**) {
             std::string name;
             { std::lock_guard<std::mutex> lock(nameLock); name = gName; }
             static const char* labels[] = {"", "CHECKING", "DOWNLOADING", "DONE", "FAILED"};
-            text(r, 140, 480, 10, name.substr(0, 24));
-            text(r, 140, 560, 14, labels[state]);
-            int pct = state == 3 ? 100 : total ? (int)(done * 100.0 / total) : 0;
+            double pct = state == 3 ? 100 : total ? done * 100.0 / total : 0;
             if (pct > 100) pct = 100;
-            text(r, 140, 660, 24, std::to_string(pct) + "%");
-            box(r, 140, 810, 860, 60, 30, 50, 35);
-            box(r, 140, 810, 860 * pct / 100, 60, 0, 220, 70);
+            shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
+            if (pct - shown < 0.5) shown = pct;
+            text(r, 140, 480, 5, name.substr(0, 34));
+            // أيقونة وتحتها شريط رفيع مثل PS4
+            SDL_Rect ir = {140, 540, 340, 340};
+            box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
+            if (icon) SDL_RenderCopy(r, icon, nullptr, &ir);
+            box(r, 140, 900, 340, 26, 255, 255, 255);
+            box(r, 143, 903, 334, 20, 20, 30, 60);
+            int fill = (int)(328 * shown / 100);
+            box(r, 146, 906, fill, 14, 0, 220, 90);
+            if (state == 1 || state == 2)   // لمعة متحركة
+                box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
+            text(r, 530, 560, 5, labels[state]);
+            text(r, 530, 630, 16, std::to_string((int)shown) + "%");
             if (state == 2) {
                 char line[64];
                 snprintf(line, sizeof(line), "%.1f MB/S", speed);
-                text(r, 140, 900, 12, line);
+                text(r, 530, 780, 5, line);
                 snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
-                text(r, 140, 975, 12, line);
+                text(r, 530, 840, 4, line);
             }
         } else {
             for (int i = 0; i < 8; i++)
