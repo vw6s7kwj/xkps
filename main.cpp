@@ -463,7 +463,9 @@ static std::string install(const std::string& url, long long size) {
     params.userId = user;
     params.id = contentId;
     params.contentUrl = link.c_str();
-    params.contentName = title;
+    static std::string shownName;
+    shownName = name.empty() ? std::string(title) : name;
+    params.contentName = shownName.c_str();
     params.iconPath = "";
     params.playgoScenarioId = "0";
     params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
