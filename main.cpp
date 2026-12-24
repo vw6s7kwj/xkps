@@ -576,6 +576,15 @@ static bool sendAll(int c, const void* data, size_t n) {
     return true;
 }
 
+// إشعارات تشخيص: أول 12 فقط حتى لا تمتلئ الشاشة
+static void trace(const char* what, unsigned long long a, unsigned long long b) {
+    static std::atomic<int> count(0);
+    if (count++ >= 12) return;
+    char m[160];
+    snprintf(m, sizeof(m), "%s %llu %llu", what, a, b);
+    notify(m);
+}
+
 // ينقل الجزء المطلوب من الموقع إلى نظام PS4، ويعيد الاتصال إذا انقطع
 static void stream(int c, const std::string& url, unsigned long long from,
                    unsigned long long to) {
@@ -589,20 +598,26 @@ static void stream(int c, const std::string& url, unsigned long long from,
         if (q >= 0) {
             std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(to);
             hHeader(q, "Range", range.c_str(), 0);
-            int code = 0;
-            if (hSend(q, nullptr, 0) >= 0 && hStatus(q, &code) >= 0 &&
-                (code == 206 || (code == 200 && from == 0))) {
+            int code = 0, ret = hSend(q, nullptr, 0);
+            if (ret >= 0) hStatus(q, &code);
+            if (code != 206 && !(code == 200 && from == 0))
+                trace("E2 remote send/code", (unsigned)ret, code);
+            else {
                 while (from <= to) {
                     unsigned long long left = to - from + 1;
                     size_t want = left < buf.size() ? (size_t)left : buf.size();
                     int n = hRead(q, buf.data(), want);
-                    if (n <= 0) break;
-                    if (!sendAll(c, buf.data(), n)) { clientGone = true; break; }
+                    if (n <= 0) { trace("E3 remote read/at", (unsigned)n, from); break; }
+                    if (!sendAll(c, buf.data(), n)) {
+                        trace("E4 PS4 closed at", from, to);
+                        clientGone = true;
+                        break;
+                    }
                     from += n;
                 }
             }
             hDelReq(q);
-        }
+        } else trace("E1 remote open", (unsigned)conn, (unsigned)q);
         if (conn >= 0) hDelConn(conn);
         if (clientGone) return;
         if (from > before) failures = 0;
@@ -634,6 +649,7 @@ static void servePkg(int c, const std::string& req, bool head) {
         sendAll(c, no, strlen(no));
         return;
     }
+    trace(head ? "P0 PS4 HEAD" : "P1 PS4 GET", from, to);
     std::string h = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
     h += "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: " +
          std::to_string(to - from + 1) + "\r\n";
@@ -712,7 +728,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v6");
+    notify("1 start v7");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
