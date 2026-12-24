@@ -316,7 +316,15 @@ static int loadInternal(uint32_t id, const char* name) {
         !symbol(0x2001, "sceKernelGetModuleInfo", info))
         return loadModule((std::string(name) + ".sprx").c_str());
     int ret = load(id);
-    if (ret) return ret < 0 ? ret : -ret;
+    if (ret) {
+        // إذا فشل sysmodule نجرب التحميل المباشر من مسار المكتبة
+        int h = loadModule((std::string(name) + ".sprx").c_str());
+        if (h > 0) return h;
+        char m[128];
+        snprintf(m, sizeof(m), "%s: sysmodule 0x%08X, path 0x%08X", name, (unsigned)ret, (unsigned)h);
+        notify(m);
+        return ret < 0 ? ret : -ret;
+    }
     static int handles[256];
     size_t count = 0;
     if (list(handles, 256, &count) == 0)
