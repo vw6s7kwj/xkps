@@ -53,6 +53,7 @@ struct BgftProgress {
     int preparingPercent, localCopyPercent;
     char spare[64];
 };
+static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ بدء التطبيق
 static std::atomic<int> gTask(-1);
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
@@ -498,6 +499,14 @@ static std::string install(const std::string& url, long long size) {
 
     int user = 0;
     int ret = getUser(&user);
+    if (ret) {                      // نعيد التهيئة ونجرب مرة ثانية
+        userInit(nullptr);
+        ret = getUser(&user);
+    }
+    if (ret && gUser != -1) {       // نستخدم المستخدم المحفوظ
+        user = gUser;
+        ret = 0;
+    }
     if (ret) return hexError("get user", ret);
 
     static std::string link;
@@ -554,7 +563,10 @@ static void padOpen() {
     userInit(nullptr);
     int user = 0;
     init();
-    if (getUser(&user) == 0) padHandle = open(user, 0, 0, nullptr);
+    if (getUser(&user) == 0) {
+        gUser = user;
+        padHandle = open(user, 0, 0, nullptr);
+    }
 }
 
 static unsigned int padButtons() {
@@ -597,7 +609,7 @@ static void checker() {
 
 // ===== تثبيت مباشر من الموبايل (بدون حفظ الملف على PS4) =====
 // PS4 يطلب جزء من الملف، والصفحة على الموبايل ترسله، فيمر مباشرة إلى التثبيت
-static const long long CHUNK = 4 * 1024 * 1024;
+static const long long CHUNK = 1024 * 1024;
 struct Job {
     long long off, len;
     int seq;
@@ -6778,7 +6790,7 @@ static bool jpegDecode(Jpeg& j, const unsigned char* src, size_t n, uint32_t* ou
     return true;
 }
 
-static const int VW = 1920, VH = 1080, VFPS = 15, SLOTS = 6, WORKERS = 5;
+static const int VW = 1920, VH = 1080, VFPS = 15, SLOTS = 4, WORKERS = 4;
 static SDL_Texture* videoTex = nullptr;
 static std::vector<unsigned char> videoData;
 static std::vector<size_t> frames;          // مكان كل فريم داخل البيانات
@@ -6874,7 +6886,7 @@ static void musicStart() {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v10");
+    notify("1 start v12");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -6943,10 +6955,6 @@ int main(int, char**) {
                 SDL_RenderCopy(r, covers[i % covers.size()], nullptr, &d);
             }
         }
-        if (logo) {
-            SDL_Rect d = {360, 40, 420, 420};
-            SDL_RenderCopy(r, logo, nullptr, &d);
-        }
         int task = gTask, state = gState;
         if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; paused = false; lastPoll = lastMove = now; }
         unsigned int buttons = padButtons(), pressed = buttons & ~oldButtons;
@@ -7006,6 +7014,7 @@ int main(int, char**) {
             text(r, 140, 480, 5, name.substr(0, 32));
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
+            box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
             if (icon) SDL_RenderCopy(r, icon, nullptr, &ir);
             box(r, 140, 900, 340, 26, 255, 255, 255);
             box(r, 143, 903, 334, 20, 20, 30, 60);
