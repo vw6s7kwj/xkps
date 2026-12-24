@@ -18,7 +18,6 @@
 #include <string>
 #include <vector>
 #include "qrcodegen.hpp"
-#include <dirent.h>
 #include "ui.h"
 
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
@@ -36,6 +35,9 @@ static std::vector<std::string> queue;
 static std::mutex queueLock;
 static std::string manifest;            // ملف وصف التنزيل الذي يقرأه نظام PS4
 static std::mutex manifestLock;
+// روابط اللعبة الأصلية: نظام PS4 يحمل من التطبيق، والتطبيق يحمل من الموقع
+struct Source { std::string url; unsigned long long size; };
+static std::vector<Source> sources;    // محمية بـ manifestLock
 
 struct BgftProgress {
     unsigned int bits; int errorResult;
@@ -91,30 +93,6 @@ static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B
 static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
     Font& f = px >= 10 ? fontL : px >= 5 ? fontM : fontS;
     drawText(r, f, x, y - (px >= 10 ? 53 : px >= 5 ? 17 : 11), t, 255, 255, 255);
-}
-
-// أغلفة الألعاب المثبتة على الجهاز تتحرك بالخلفية
-static std::vector<SDL_Texture*> loadCovers(SDL_Renderer* r) {
-    std::vector<SDL_Texture*> out;
-    DIR* dir = opendir("/user/appmeta");
-    if (!dir) return out;
-    while (dirent* e = readdir(dir)) {
-        if (out.size() >= 14) break;
-        if (strncmp(e->d_name, "CUSA", 4) != 0) continue;
-        std::string path = std::string("/user/appmeta/") + e->d_name + "/icon0.png";
-        FILE* in = fopen(path.c_str(), "rb");
-        if (!in) continue;
-        std::vector<unsigned char> d(2 * 1024 * 1024);
-        d.resize(fread(d.data(), 1, d.size(), in));
-        fclose(in);
-        if (SDL_Texture* t = pngTexture(r, d, 230)) {
-            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-            SDL_SetTextureAlphaMod(t, 80);
-            out.push_back(t);
-        }
-    }
-    closedir(dir);
-    return out;
 }
 
 // مثلث ممتلئ
@@ -224,9 +202,9 @@ static bool httpInit() {
         !symbol(http, "sceHttpAddRequestHeader", hHeader) ||
         !symbol(http, "sceHttpDeleteRequest", hDelReq) ||
         !symbol(http, "sceHttpDeleteConnection", hDelConn)) return false;
-    int mem = pool("xkps", 64 * 1024, 0);
-    int ctx = sslInit(512 * 1024);
-    int lib = init(mem, ctx, 512 * 1024);
+    int mem = pool("xkps", 256 * 1024, 0);
+    int ctx = sslInit(1024 * 1024);
+    int lib = init(mem, ctx, 1024 * 1024);
     if (mem < 0 || ctx < 0 || lib < 0) return false;
     hTemplate = tmpl(lib, "XKPS", 2, 1);
     // ردود بعض المواقع (مثل GitHub) أكبر من الحد الافتراضي 0x80431073
@@ -436,16 +414,14 @@ static std::string install(const std::string& url, long long size) {
     char digest[65];
     for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
 
-    std::string safeUrl;
-    for (char c : url) {
-        if (c == '"' || c == '\\') return "install: bad characters in link";
-        safeUrl += c;
-    }
     {
         std::lock_guard<std::mutex> lock(manifestLock);
         std::string n = std::to_string(size);
+        std::string local = "http://" + localIp() + ":" + std::to_string(PORT) + "/" +
+                            std::to_string(sources.size()) + ".pkg";
+        sources.push_back({url, (unsigned long long)size});
         manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
-                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safeUrl +
+                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + local +
                    "\",\"fileOffset\":0,\"fileSize\":" + n +
                    ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
@@ -589,9 +565,86 @@ static void checker() {
     }
 }
 
-static void serve(int server) {
-    int c = accept(server, nullptr, nullptr);
-    if (c < 0) { usleep(100000); return; }
+static bool sendAll(int c, const void* data, size_t n) {
+    const char* p = (const char*)data;
+    while (n > 0) {
+        int sent = send(c, p, n, 0);
+        if (sent <= 0) return false;
+        p += sent;
+        n -= sent;
+    }
+    return true;
+}
+
+// ينقل الجزء المطلوب من الموقع إلى نظام PS4، ويعيد الاتصال إذا انقطع
+static void stream(int c, const std::string& url, unsigned long long from,
+                   unsigned long long to) {
+    std::vector<unsigned char> buf(64 * 1024);
+    int failures = 0;
+    while (from <= to && failures < 5) {
+        unsigned long long before = from;
+        int conn = hConn(hTemplate, url.c_str(), 0);
+        int q = conn >= 0 ? hReq(conn, 0, url.c_str(), 0) : -1;
+        bool clientGone = false;
+        if (q >= 0) {
+            std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(to);
+            hHeader(q, "Range", range.c_str(), 0);
+            int code = 0;
+            if (hSend(q, nullptr, 0) >= 0 && hStatus(q, &code) >= 0 &&
+                (code == 206 || (code == 200 && from == 0))) {
+                while (from <= to) {
+                    unsigned long long left = to - from + 1;
+                    size_t want = left < buf.size() ? (size_t)left : buf.size();
+                    int n = hRead(q, buf.data(), want);
+                    if (n <= 0) break;
+                    if (!sendAll(c, buf.data(), n)) { clientGone = true; break; }
+                    from += n;
+                }
+            }
+            hDelReq(q);
+        }
+        if (conn >= 0) hDelConn(conn);
+        if (clientGone) return;
+        if (from > before) failures = 0;
+        else { failures++; sleep(2); }
+    }
+}
+
+static void servePkg(int c, const std::string& req, bool head) {
+    size_t id = strtoul(req.c_str() + req.find('/') + 1, nullptr, 10);
+    Source src = {"", 0};
+    {
+        std::lock_guard<std::mutex> lock(manifestLock);
+        if (id < sources.size()) src = sources[id];
+    }
+    unsigned long long from = 0, to = src.size - 1;
+    bool partial = false;
+    std::string low = req;
+    for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch += 32;
+    size_t at = low.find("\r\nrange: bytes=");
+    if (at != std::string::npos) {
+        char* end = nullptr;
+        from = strtoull(req.c_str() + at + 15, &end, 10);
+        if (*end == '-' && end[1] >= '0' && end[1] <= '9') to = strtoull(end + 1, nullptr, 10);
+        partial = true;
+    }
+    if (to >= src.size) to = src.size - 1;
+    if (src.url.empty() || from > to) {
+        const char* no = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sendAll(c, no, strlen(no));
+        return;
+    }
+    std::string h = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
+    h += "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: " +
+         std::to_string(to - from + 1) + "\r\n";
+    if (partial)
+        h += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
+             std::to_string(src.size) + "\r\n";
+    h += "Connection: close\r\n\r\n";
+    if (sendAll(c, h.data(), h.size()) && !head) stream(c, src.url, from, to);
+}
+
+static void handle(int c) {
     timeval tv = {1, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     std::string req;
@@ -600,6 +653,14 @@ static void serve(int server) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
+    }
+    // طلبات ملف اللعبة: "/0.pkg" ، "/1.pkg" ...
+    size_t slash = req.find('/'), space = req.find(' ', slash);
+    if (slash != std::string::npos && space != std::string::npos && space - slash > 4 &&
+        req.compare(space - 4, 4, ".pkg") == 0 && req[slash + 1] >= '0' && req[slash + 1] <= '9') {
+        servePkg(c, req, req.compare(0, 5, "HEAD ") == 0);
+        close(c);
+        return;
     }
     bool head = req.compare(0, 12, "HEAD /m.json") == 0;
     if (head || req.compare(0, 11, "GET /m.json") == 0) {
@@ -641,10 +702,17 @@ static void serve(int server) {
     close(c);
 }
 
+// كل اتصال في thread مستقل حتى لا يوقف التحميل باقي الطلبات
+static void serve(int server) {
+    int c = accept(server, nullptr, nullptr);
+    if (c < 0) { usleep(100000); return; }
+    std::thread(handle, c).detach();
+}
+
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v5");
+    notify("1 start v6");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -688,28 +756,12 @@ int main(int, char**) {
     double speed = 0, shown = 0;
     SDL_Texture* icon = nullptr;
     int iconVer = 0;
-    std::vector<SDL_Texture*> covers = loadCovers(r);
-    if (covers.empty()) notify("no game covers found");
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        if (covers.empty()) {
-            for (int i = 0; i < 120; i++) {
-                int w = 5 + i % 9;
-                int x = (i * 397) % 1920;
-                int y = (i * 211) % 1080;
-                box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
-            }
-        } else {
-            for (int i = 0; i < 24; i++) {
-                int col = i % 8, row = i / 8;
-                SDL_Rect d = {col * 244 - 10, row * 360 + 60, 230, 230};
-                SDL_RenderCopy(r, covers[i % covers.size()], nullptr, &d);
-            }
-        }
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
