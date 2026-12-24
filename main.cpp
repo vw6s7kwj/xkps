@@ -390,6 +390,28 @@ static std::string hexError(const char* step, int code) {
     return msg;
 }
 
+// فك الـ sandbox عن طريق GoldHEN (syscall 500، الأمر 2) - بدونه لا تتحمل AppInstUtil
+struct JailbreakBackup {
+    uint32_t uid, ruid, rgid, groups;
+    uint64_t paid, caps[2];
+    void* prison;
+    void *cdir, *jdir, *rdir;
+};
+static bool jailbreak() {
+    static JailbreakBackup backup;
+    static bool done = false;
+    if (done) return true;
+    long ret = 500;              // رقم الـ syscall
+    unsigned char failed = 0;
+    register long cmd __asm__("rdi") = 2;
+    register void* data __asm__("rsi") = &backup;
+    __asm__ volatile("syscall; setc %1"
+        : "+a"(ret), "=q"(failed), "+r"(cmd), "+r"(data)
+        :: "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    done = !failed && ret == 0;
+    return done;
+}
+
 // يسجّل مهمة تنزيل وتثبيت لدى نظام PS4 (نفس طريقة Remote Package Installer)
 static std::string install(const std::string& url, long long size) {
     static unsigned char h[4096];
@@ -424,6 +446,7 @@ static std::string install(const std::string& url, long long size) {
                    ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
 
+    if (!jailbreak()) return "install: GoldHEN jailbreak failed";
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
     if (util <= 0) return hexError("load AppInstUtil", util);
     int bgft = loadInternal(0x8000002A, "libSceBgft");
