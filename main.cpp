@@ -218,6 +218,15 @@ static bool httpInit() {
 static std::string request(const std::string& url, int method, long long* size,
                            unsigned char* out, size_t want,
                            unsigned long long from = 0) {
+    if (!url.empty() && url[0] == '/') {
+        FILE* f = fopen(url.c_str(), "rb");
+        if (!f) return "cannot open file";
+        bool ok = true;
+        if (size) { ok = fseeko(f, 0, SEEK_END) == 0; *size = ftello(f); }
+        if (ok && out) ok = fseeko(f, from, SEEK_SET) == 0 && fread(out, 1, want, f) == want;
+        fclose(f);
+        return ok ? "OK" : "short read";
+    }
     if (!httpInit()) return "http init failed";
     int c = hConn(hTemplate, url.c_str(), 0);
     if (c < 0) return "connect failed";
@@ -257,7 +266,8 @@ static std::string request(const std::string& url, int method, long long* size,
 }
 
 static std::string checkLink(const std::string& url, long long& size) {
-    if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) return "bad link";
+    bool local = !url.empty() && url[0] == '/';
+    if (!local && url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) return "bad link";
     for (unsigned char ch : url) if (ch <= 32) return "bad link (spaces)";
     // بعض المواقع ترفض HEAD: نكمل ونفحص ترويسة PKG مباشرة
     if (request(url, 2, &size, nullptr, 0) != "OK") size = 0;
@@ -597,6 +607,19 @@ static void trace(const char* what, unsigned long long a, unsigned long long b) 
 static void stream(int c, const std::string& url, unsigned long long from,
                    unsigned long long to) {
     std::vector<unsigned char> buf(64 * 1024);
+    if (!url.empty() && url[0] == '/') {
+        FILE* f = fopen(url.c_str(), "rb");
+        if (!f) return;
+        if (fseeko(f, from, SEEK_SET) == 0)
+            while (from <= to) {
+                unsigned long long left = to - from + 1;
+                size_t n = fread(buf.data(), 1, left < buf.size() ? (size_t)left : buf.size(), f);
+                if (n == 0 || !sendAll(c, buf.data(), n)) break;
+                from += n;
+            }
+        fclose(f);
+        return;
+    }
     int failures = 0;
     while (from <= to && failures < 5) {
         unsigned long long before = from;
@@ -668,6 +691,54 @@ static void servePkg(int c, const std::string& req, bool head) {
     if (sendAll(c, h.data(), h.size()) && !head) stream(c, src.url, from, to);
 }
 
+// يستقبل الملف من المتصفح ويحفظه على البلي ثم يضيفه للقائمة
+static void upload(int c, const std::string& req) {
+    static std::atomic<bool> busy(false);
+    static int number = 0;
+    auto reply = [c](const char* msg) {
+        std::string out = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                          std::to_string(strlen(msg)) + "\r\n\r\n" + msg;
+        sendAll(c, out.data(), out.size());
+    };
+    std::string low = req.substr(0, req.find("\r\n\r\n"));
+    for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch += 32;
+    size_t at = low.find("\r\ncontent-length:");
+    unsigned long long total = at == std::string::npos ? 0 : strtoull(low.c_str() + at + 17, nullptr, 10);
+    if (total < 4096) { reply("ملف غير صالح"); return; }
+    if (busy.exchange(true)) { reply("يوجد رفع آخر الآن"); return; }
+    if (!jailbreak()) { busy = false; reply("فشل GoldHEN"); return; }
+    if (number == 0)   // حذف ملفات التشغيل السابق لتوفير المساحة
+        for (int i = 0; i < 100; i++) remove(("/data/xkps_" + std::to_string(i) + ".pkg").c_str());
+    std::string path = "/data/xkps_" + std::to_string(number++) + ".pkg";
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) { busy = false; reply("لا يمكن إنشاء الملف"); return; }
+    timeval tv = {60, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    size_t body = req.find("\r\n\r\n") + 4;
+    unsigned long long got = req.size() - body;
+    bool ok = got == 0 || fwrite(req.data() + body, 1, got, f) == got;
+    std::vector<char> buf(256 * 1024);
+    int last = -1;
+    while (ok && got < total) {
+        int n = recv(c, buf.data(), buf.size(), 0);
+        if (n <= 0) break;
+        ok = fwrite(buf.data(), 1, n, f) == (size_t)n;
+        got += n;
+        int pct = (int)(got * 100 / total);
+        if (pct != last && gState != 2) { last = pct; setName("UPLOAD " + std::to_string(pct) + "%"); }
+    }
+    if (fclose(f) != 0) ok = false;
+    if (ok && got == total) {
+        { std::lock_guard<std::mutex> lock(queueLock); queue.push_back(path); }
+        reply("تم الرفع، التثبيت يبدأ الآن على البلي");
+    } else {
+        remove(path.c_str());
+        setName("UPLOAD FAILED");
+        reply(ok ? "انقطع الرفع" : "لا توجد مساحة كافية");
+    }
+    busy = false;
+}
+
 static void handle(int c) {
     timeval tv = {1, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -677,6 +748,11 @@ static void handle(int c) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
+    }
+    if (req.compare(0, 12, "POST /upload") == 0 && req.find("\r\n\r\n") != std::string::npos) {
+        upload(c, req);
+        close(c);
+        return;
     }
     // طلبات ملف اللعبة: "/0.pkg" ، "/1.pkg" ...
     size_t slash = req.find('/'), space = req.find(' ', slash);
@@ -721,7 +797,18 @@ static void handle(int c) {
         "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
         "<h1>XKPS</h1><form><input name=u type=text required placeholder='ضع هنا رابط PKG' "
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
-        "إرسال</button></form>" + msg;
+        "إرسال</button></form>" + msg +
+        R"HTML(<hr><h2>رفع ملف مباشر</h2>
+<input id=f type=file accept=.pkg style='width:100%'>
+<button onclick=up() style='width:100%;padding:14px;margin-top:12px'>رفع وتثبيت</button>
+<p id=s></p><script>
+function up(){var file=f.files[0];if(!file){s.textContent='اختر ملف';return}
+var x=new XMLHttpRequest();x.open('POST','/upload');
+x.upload.onprogress=function(e){s.textContent=Math.floor(e.loaded*100/e.total)+'%'};
+x.onload=function(){s.textContent=x.responseText};
+x.onerror=function(){s.textContent='انقطع الاتصال'};
+x.send(file)}
+</script>)HTML";
     send(c, page.data(), page.size(), 0);
     close(c);
 }
@@ -736,7 +823,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v8");
+    notify("1 start v9");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -846,7 +933,7 @@ int main(int, char**) {
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
             if (pct - shown < 0.5) shown = pct;
-            text(r, 140, 480, 5, name.substr(0, 32));
+            text(r, 140, 480, 5, name.substr(0, 60));
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
             box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
