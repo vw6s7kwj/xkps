@@ -25,6 +25,7 @@
 #include <ctime>
 #include <memory>
 #include <deque>
+#include <algorithm>
 #include "ui.h"
 
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
@@ -54,6 +55,8 @@ struct BgftProgress {
 };
 static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ بدء التطبيق
 static std::atomic<int> gTask(-1);
+static std::atomic<unsigned long> gDlDone(0), gDlTotal(0);   // تقدم التحميل إلى الجهاز
+static std::atomic<bool> gDlPause(false), gDlCancel(false);
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
@@ -421,7 +424,59 @@ static bool jailbreak() {
     return done;
 }
 
-// يسجّل مهمة تنزيل وتثبيت لدى نظام PS4 (نفس طريقة Remote Package Installer)
+// يحمل الملف كامل إلى الجهاز قبل التثبيت
+static std::string downloadFile(const std::string& url, long long size, const std::string& path) {
+    static bool cleaned = false;
+    if (!cleaned) {                  // نحذف ملفات التحميل القديمة أول مرة
+        if (DIR* dir = opendir("/user/data")) {
+            while (dirent* e = readdir(dir))
+                if (strncmp(e->d_name, "xkps_", 5) == 0)
+                    remove((std::string("/user/data/") + e->d_name).c_str());
+            closedir(dir);
+        }
+        cleaned = true;
+    }
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd < 0) return "download: cannot create file";
+    static unsigned char buf[2 * 1024 * 1024];
+    gDlDone = 0;
+    gDlTotal = (unsigned long)size;
+    gDlPause = false;
+    gDlCancel = false;
+    gState = 2;
+    std::string error;
+    long long off = 0;
+    int fails = 0;
+    while (off < size && error.empty()) {
+        if (gDlCancel) { error = "download: cancelled"; break; }
+        if (gDlPause) { usleep(200000); continue; }
+        size_t want = (size_t)std::min<long long>(sizeof(buf), size - off);
+        std::string r = request(url, 0, nullptr, buf, want, off);
+        if (r != "OK") {             // نعيد المحاولة من نفس المكان
+            if (++fails >= 10) error = "download: " + r;
+            else sleep(2);
+            continue;
+        }
+        fails = 0;
+        for (size_t w = 0; w < want;) {
+            ssize_t n = write(fd, buf + w, want - w);
+            if (n <= 0) { error = "download: write failed (no space?)"; break; }
+            w += n;
+        }
+        off += want;
+        gDlDone = (unsigned long)off;
+    }
+    close(fd);
+    if (!error.empty()) { remove(path.c_str()); return error; }
+    return "OK";
+}
+
+struct OrbisBgftDownloadParamEx {
+    OrbisBgftDownloadParam params;
+    unsigned int slot;
+};
+
+// يحمل الملف ثم يسجّل تثبيته من ذاكرة الجهاز
 static std::string install(const std::string& url, long long size) {
     static unsigned char h[4096];
     if (!readPkgHeader(url, h)) return "install: cannot read PKG header";
@@ -441,20 +496,6 @@ static std::string install(const std::string& url, long long size) {
     char digest[65];
     for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
 
-    std::string safeUrl;
-    for (char c : url) {
-        if (c == '"' || c == '\\') return "install: bad characters in link";
-        safeUrl += c;
-    }
-    {
-        std::lock_guard<std::mutex> lock(manifestLock);
-        std::string n = std::to_string(size);
-        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
-                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safeUrl +
-                   "\",\"fileOffset\":0,\"fileSize\":" + n +
-                   ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
-    }
-
     if (!jailbreak()) return "install: GoldHEN jailbreak failed";
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
     if (util <= 0) return hexError("load AppInstUtil", util);
@@ -465,13 +506,13 @@ static std::string install(const std::string& url, long long size) {
 
     int (*appInit)() = nullptr;
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
-    int (*reg)(OrbisBgftDownloadParam*, int*) = nullptr;
+    int (*reg)(OrbisBgftDownloadParamEx*, int*) = nullptr;
     int (*start)(int) = nullptr;
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
         !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
-        !symbol(bgft, "sceBgftServiceDownloadRegisterTask", reg) ||
+        !symbol(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", reg) ||
         !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) ||
         !symbol(users, "sceUserServiceInitialize", userInit) ||
         !symbol(users, "sceUserServiceGetForegroundUser", getUser))
@@ -504,14 +545,21 @@ static std::string install(const std::string& url, long long size) {
     }
     if (ret) return hexError("get user", ret);
 
-    static std::string link;
-    link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
-    OrbisBgftDownloadParam params;
-    memset(&params, 0, sizeof(params));
+    static std::string file;
+    file = std::string("/user/data/xkps_") + contentId + ".pkg";
+    std::string got = downloadFile(url, size, file);
+    if (got != "OK") return got;
+
+    OrbisBgftDownloadParamEx ex;
+    memset(&ex, 0, sizeof(ex));
+    OrbisBgftDownloadParam& params = ex.params;
     params.entitlementType = 5;
     params.userId = user;
     params.id = contentId;
-    params.contentUrl = link.c_str();
+    params.contentUrl = file.c_str();
+    params.contentExUrl = "";
+    params.skuId = "";
+    params.releaseDate = "";
     static std::string shownName;
     shownName = name.empty() ? std::string(title) : name;
     params.contentName = shownName.c_str();
@@ -523,7 +571,7 @@ static std::string install(const std::string& url, long long size) {
     params.packageSize = size;
 
     int task = -1;
-    ret = reg(&params, &task);
+    ret = reg(&ex, &task);
     if ((unsigned)ret == 0x80990088u) return "install: already installed";
     if (ret) return hexError("register", ret);
     ret = start(task);
@@ -5831,6 +5879,18 @@ int main(int, char**) {
         if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; paused = false; lastPoll = lastMove = now; }
         unsigned int buttons = padButtons(), pressed = buttons & ~oldButtons;
         oldButtons = buttons;
+        if (state == 2 && task < 0) {      // مرحلة التحميل إلى الجهاز
+            if (pressed & 0x8000) { paused = !paused; gDlPause = paused; speed = 0; lastMove = now; }
+            else if (pressed & 0x2000) { gDlCancel = true; gDlPause = false; }
+            if (now - lastPoll >= 1000) {
+                unsigned long cur = gDlDone;
+                if (cur > done) lastMove = now;
+                speed = cur >= done ? (cur - done) / 1048576.0 * 1000 / (now - lastPoll) : 0;
+                done = cur;
+                total = gDlTotal;
+                lastPoll = now;
+            }
+        }
         if (state == 2 && task >= 0) {
             if (pressed & 0x8000) {            // مربع: إيقاف مؤقت / متابعة
                 int (*fn)(int) = paused ? gResume : gPause;
