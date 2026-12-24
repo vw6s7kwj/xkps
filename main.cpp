@@ -496,6 +496,20 @@ static std::string install(const std::string& url, long long size) {
     char digest[65];
     for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
 
+    std::string safeUrl;
+    for (char c : url) {
+        if (c == '"' || c == '\\') return "install: bad characters in link";
+        safeUrl += c;
+    }
+    {
+        std::lock_guard<std::mutex> lock(manifestLock);
+        std::string n = std::to_string(size);
+        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
+                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safeUrl +
+                   "\",\"fileOffset\":0,\"fileSize\":" + n +
+                   ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
+    }
+
     if (!jailbreak()) return "install: GoldHEN jailbreak failed";
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
     if (util <= 0) return hexError("load AppInstUtil", util);
@@ -508,6 +522,8 @@ static std::string install(const std::string& url, long long size) {
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
     int (*reg)(OrbisBgftDownloadParamEx*, int*) = nullptr;
     int (*start)(int) = nullptr;
+    int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
+    symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
@@ -545,18 +561,15 @@ static std::string install(const std::string& url, long long size) {
     }
     if (ret) return hexError("get user", ret);
 
-    static std::string file;
-    file = std::string("/user/data/xkps_") + contentId + ".pkg";
-    std::string got = downloadFile(url, size, file);
-    if (got != "OK") return got;
-
     OrbisBgftDownloadParamEx ex;
     memset(&ex, 0, sizeof(ex));
     OrbisBgftDownloadParam& params = ex.params;
     params.entitlementType = 5;
     params.userId = user;
     params.id = contentId;
-    params.contentUrl = file.c_str();
+    static std::string link;
+    link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
+    params.contentUrl = link.c_str();
     params.contentExUrl = "";
     params.skuId = "";
     params.releaseDate = "";
@@ -570,8 +583,19 @@ static std::string install(const std::string& url, long long size) {
     params.packageSubType = "";
     params.packageSize = size;
 
+    // أولاً: تحميل واحد في خلفية النظام. إذا فشل التسجيل نحمل الملف ثم نثبته
     int task = -1;
-    ret = reg(&ex, &task);
+    ret = regUrl ? regUrl(&params, &task) : -1;
+    if (ret && (unsigned)ret != 0x80990088u) {
+        notify(hexError("direct register", ret).c_str());
+        static std::string file;
+        file = std::string("/user/data/xkps_") + contentId + ".pkg";
+        std::string got = downloadFile(url, size, file);
+        if (got != "OK") return got;
+        params.contentUrl = file.c_str();
+        task = -1;
+        ret = reg(&ex, &task);
+    }
     if ((unsigned)ret == 0x80990088u) return "install: already installed";
     if (ret) return hexError("register", ret);
     ret = start(task);
@@ -895,6 +919,8 @@ static void handle(int c) {
         "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p>"
         "<script>b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
         "b.disabled=true;var end='';"
+        "var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator(),g=a.createGain();"
+        "g.gain.value=0.01;o.frequency.value=30;o.connect(g);g.connect(a.destination);o.start();"
         "try{var r=await fetch('/start?size='+x.size+'&name='+encodeURIComponent(x.name),{method:'POST'});"
         "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
         "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';"
@@ -904,7 +930,7 @@ static void handle(int c) {
         "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
         "await Promise.all([w(),w(),w()]);"
         "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
-        "}catch(e){s.textContent='تعذر الاتصال'}b.disabled=false}</script>";
+        "}catch(e){s.textContent='تعذر الاتصال'}a.close();b.disabled=false}</script>";
     send(c, page.data(), page.size(), 0);
     close(c);
 }
