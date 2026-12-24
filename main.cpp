@@ -14,33 +14,19 @@
 #include <cstdio>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 #include "qrcodegen.hpp"
 
-// تعريفات BGFT (غير موجودة في التولتشين، والدوال تُحمّل وقت التشغيل)
-struct OrbisBgftInitParams {
-    void* heap;
-    size_t heapSize;
-};
-
+struct OrbisBgftInitParams { void* heap; size_t heapSize; };
 struct OrbisBgftDownloadParam {
-    int userId;
-    int entitlementType;
-    const char* id;
-    const char* contentUrl;
-    const char* contentExUrl;
-    const char* contentName;
-    const char* iconPath;
-    const char* skuId;
+    int userId; int entitlementType;
+    const char *id, *contentUrl, *contentExUrl, *contentName, *iconPath, *skuId;
     int option;
-    const char* playgoScenarioId;
-    const char* releaseDate;
-    const char* packageType;
-    const char* packageSubType;
+    const char *playgoScenarioId, *releaseDate, *packageType, *packageSubType;
     unsigned long packageSize;
 };
-
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
 static const int PORT = 12800;
@@ -48,6 +34,16 @@ static std::vector<std::string> queue;
 static std::mutex queueLock;
 static std::string manifest;            // ملف وصف التنزيل الذي يقرأه نظام PS4
 static std::mutex manifestLock;
+
+struct BgftProgress {
+    unsigned int bits; int errorResult;
+    unsigned long length, transferred, lengthTotal, transferredTotal;
+    unsigned int numIndex, numTotal, restSec, restSecTotal;
+    int preparingPercent, localCopyPercent;
+    char spare[64];
+};
+static std::atomic<int> gTask(-1);
+static int (*gProgress)(int, BgftProgress*) = nullptr;
 
 // إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
 static void notify(const char* text) {
@@ -70,6 +66,22 @@ static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B
     SDL_Rect rc = {x, y, w, h};
     SDL_SetRenderDrawColor(r, R, G, B, 255);
     SDL_RenderFillRect(r, &rc);
+}
+
+// خط صغير 3x5 للأرقام والوحدات
+static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
+    static const char* chars = "0123456789.%MB/S";
+    static const unsigned short bits[] = {
+        0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249,
+        0x7BEF, 0x7BCF, 0x0002, 0x52A5, 0x5FED, 0x6BAE, 0x12A4, 0x388E};
+    for (char ch : t) {
+        const char* p = ch ? strchr(chars, ch) : nullptr;
+        if (p)
+            for (int i = 0; i < 15; i++)
+                if (bits[p - chars] & (1 << (14 - i)))
+                    box(r, x + (i % 3) * px, y + (i / 3) * px, px, px, 255, 255, 255);
+        x += 4 * px;
+    }
 }
 
 static std::string localIp() {
@@ -113,143 +125,104 @@ static std::string decode(const std::string& in) {
     return out;
 }
 
-// استعلام DNS بسيط عبر UDP
-static bool resolve(const std::string& host, in_addr& out) {
-    out.s_addr = inet_addr(host.c_str());
-    if (out.s_addr != INADDR_NONE) return true;
-    std::string q("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
-    for (size_t a = 0; a < host.size();) {
-        size_t b = host.find('.', a);
-        if (b == std::string::npos) b = host.size();
-        if (b == a || b - a > 63) return false;
-        q += char(b - a);
-        q += host.substr(a, b - a);
-        a = b + 1;
-    }
-    q.append("\x00\x00\x01\x00\x01", 5);
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return false;
-    timeval tv = {5, 0};
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    sockaddr_in dns = {};
-    dns.sin_family = AF_INET; dns.sin_port = htons(53);
-    dns.sin_addr.s_addr = inet_addr("8.8.8.8");
-    unsigned char r[512];
-    int n = -1;
-    if (connect(s, (sockaddr*)&dns, sizeof(dns)) == 0 && send(s, q.data(), q.size(), 0) > 0)
-        n = recv(s, r, sizeof(r), 0);
-    close(s);
-    if (n < (int)q.size() || r[0] != 0x12 || r[1] != 0x34) return false;
-    int i = q.size(), answers = r[6] * 256 + r[7];
-    while (answers-- > 0) {
-        while (i < n && r[i] != 0 && r[i] < 192) i += r[i] + 1;
-        i += (i < n && r[i] >= 192) ? 2 : 1;
-        if (i + 10 > n) break;
-        int type = r[i] * 256 + r[i+1], len = r[i+8] * 256 + r[i+9];
-        i += 10;
-        if (i + len > n) break;
-        if (type == 1 && len == 4) { memcpy(&out.s_addr, r + i, 4); return true; }
-        i += len;
-    }
-    return false;
-}
-
-// يطلب ترويسة الملف فقط (HEAD) ليعرف الاسم والحجم
-static std::string checkLink(const std::string& url, long long& size) {
-    if (url.compare(0, 8, "https://") == 0) return "https not supported yet";
-    if (url.compare(0, 7, "http://") != 0) return "bad link";
-    for (unsigned char c : url) if (c <= 32) return "bad link (spaces)";
-    size_t slash = url.find('/', 7);
-    std::string host = url.substr(7, slash == std::string::npos ? std::string::npos : slash - 7);
-    std::string path = slash == std::string::npos ? "/" : url.substr(slash);
-    std::string name = host;
-    int port = 80;
-    size_t colon = host.find(':');
-    if (colon != std::string::npos) {
-        port = atoi(host.c_str() + colon + 1);
-        name = host.substr(0, colon);
-    }
-    sockaddr_in a = {};
-    a.sin_family = AF_INET; a.sin_port = htons(port);
-    if (!resolve(name, a.sin_addr)) return "host not found";
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return "socket error";
-    timeval tv = {10, 0};
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    std::string res;
-    std::string req = "HEAD " + path + " HTTP/1.1\r\nHost: " + host +
-                      "\r\nUser-Agent: XKPS\r\nConnection: close\r\n\r\n";
-    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0 && send(s, req.data(), req.size(), 0) > 0) {
-        char buf[1024];
-        int n;
-        while (res.size() < 8192 && res.find("\r\n\r\n") == std::string::npos &&
-               (n = recv(s, buf, sizeof(buf), 0)) > 0)
-            res.append(buf, n);
-    }
-    close(s);
-    size_t sp = res.find(' ');
-    if (sp == std::string::npos) return "no answer from server";
-    int code = atoi(res.c_str() + sp + 1);
-    if (code != 200) return "server code " + std::to_string(code);
-    std::string low = res;
-    for (char& c : low) if (c >= 'A' && c <= 'Z') c += 32;
-    if (low.find("content-type: text/html") != std::string::npos) return "this is a web page, not a PKG";
-    std::string file = path.substr(0, path.find('?'));
-    file = decode(file.substr(file.rfind('/') + 1));
-    size_t len = low.find("content-length:");
-    size = len == std::string::npos ? 0 : atoll(low.c_str() + len + 15);
-    std::string mb = size <= 0 ? "unknown size" : std::to_string(size / 1048576) + " MB";
-    return "OK " + file.substr(0, 200) + " - " + mb;
-}
-
-// يقرأ أول 4 كيلوبايت من الملف (ترويسة PKG)
-static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
-    size_t slash = url.find('/', 7);
-    if (slash == std::string::npos) return false;
-    std::string host = url.substr(7, slash - 7), name = host;
-    int port = 80;
-    size_t colon = host.find(':');
-    if (colon != std::string::npos) {
-        port = atoi(host.c_str() + colon + 1);
-        name = host.substr(0, colon);
-    }
-    sockaddr_in a = {};
-    a.sin_family = AF_INET; a.sin_port = htons(port);
-    if (!resolve(name, a.sin_addr)) return false;
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return false;
-    timeval tv = {10, 0};
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    std::string req = "GET " + url.substr(slash) + " HTTP/1.1\r\nHost: " + host +
-                      "\r\nRange: bytes=0-4095\r\nConnection: close\r\n\r\n";
-    std::string res;
-    size_t body = std::string::npos;
-    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0 && send(s, req.data(), req.size(), 0) > 0) {
-        char buf[2048];
-        int n;
-        while ((body == std::string::npos || res.size() - body < 4096) && res.size() < 16384 &&
-               (n = recv(s, buf, sizeof(buf), 0)) > 0) {
-            res.append(buf, n);
-            if (body == std::string::npos) {
-                size_t end = res.find("\r\n\r\n");
-                if (end != std::string::npos) body = end + 4;
-            }
-        }
-    }
-    close(s);
-    if (body == std::string::npos || res.size() - body < 4096) return false;
-    memcpy(out, res.data() + body, 4096);
-    return true;
-}
-
 template <typename F>
 static bool symbol(int module, const char* name, F& fn) {
     void* addr = nullptr;
     if (sceKernelDlsym(module, name, &addr) != 0 || !addr) return false;
     fn = reinterpret_cast<F>(addr);
     return true;
+}
+
+static int loadModule(const char* file);
+
+static int (*hConn)(int, const char*, int);
+static int (*hReq)(int, int, const char*, uint64_t);
+static int (*hSend)(int, const void*, size_t);
+static int (*hStatus)(int, int*);
+static int (*hLength)(int, int*, uint64_t*);
+static int (*hRead)(int, void*, size_t);
+static int (*hHeader)(int, const char*, const char*, uint32_t);
+static int (*hDelReq)(int);
+static int (*hDelConn)(int);
+static int hTemplate = -1;
+
+static bool httpInit() {
+    if (hTemplate >= 0) return true;
+    int net = loadModule("libSceNet.sprx"), ssl = loadModule("libSceSsl.sprx"),
+        http = loadModule("libSceHttp.sprx");
+    int (*pool)(const char*, int, int);
+    int (*sslInit)(size_t);
+    int (*init)(int, int, size_t);
+    int (*tmpl)(int, const char*, int, int);
+    if (!symbol(net, "sceNetPoolCreate", pool) || !symbol(ssl, "sceSslInit", sslInit) ||
+        !symbol(http, "sceHttpInit", init) || !symbol(http, "sceHttpCreateTemplate", tmpl) ||
+        !symbol(http, "sceHttpCreateConnectionWithURL", hConn) ||
+        !symbol(http, "sceHttpCreateRequestWithURL", hReq) ||
+        !symbol(http, "sceHttpSendRequest", hSend) ||
+        !symbol(http, "sceHttpGetStatusCode", hStatus) ||
+        !symbol(http, "sceHttpGetResponseContentLength", hLength) ||
+        !symbol(http, "sceHttpReadData", hRead) ||
+        !symbol(http, "sceHttpAddRequestHeader", hHeader) ||
+        !symbol(http, "sceHttpDeleteRequest", hDelReq) ||
+        !symbol(http, "sceHttpDeleteConnection", hDelConn)) return false;
+    int mem = pool("xkps", 64 * 1024, 0);
+    int ctx = sslInit(512 * 1024);
+    int lib = init(mem, ctx, 512 * 1024);
+    if (mem < 0 || ctx < 0 || lib < 0) return false;
+    hTemplate = tmpl(lib, "XKPS", 2, 1);
+    return hTemplate >= 0;
+}
+
+// method: 0 = GET, 2 = HEAD
+static std::string request(const std::string& url, int method, long long* size,
+                           unsigned char* out, size_t want) {
+    if (!httpInit()) return "http init failed";
+    int c = hConn(hTemplate, url.c_str(), 0);
+    if (c < 0) return "connect failed";
+    int q = hReq(c, method, url.c_str(), 0);
+    std::string result = "request failed";
+    if (q >= 0) {
+        if (out) hHeader(q, "Range", "bytes=0-4095", 0);
+        int ret = hSend(q, nullptr, 0), code = 0;
+        if (ret < 0) {
+            char m[48];
+            snprintf(m, sizeof(m), "send failed 0x%08X", (unsigned)ret);
+            result = m;
+        } else if (hStatus(q, &code) < 0 || (code != 200 && code != 206)) {
+            result = "server code " + std::to_string(code);
+        } else {
+            result = "OK";
+            if (size) {
+                int kind = -1;
+                uint64_t len = 0;
+                *size = (hLength(q, &kind, &len) >= 0 && kind == 0) ? (long long)len : 0;
+            }
+            size_t got = 0;
+            while (out && got < want) {
+                int n = hRead(q, out + got, want - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            if (out && got < want) result = "short read";
+        }
+        hDelReq(q);
+    }
+    hDelConn(c);
+    return result;
+}
+
+static std::string checkLink(const std::string& url, long long& size) {
+    if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) return "bad link";
+    for (unsigned char ch : url) if (ch <= 32) return "bad link (spaces)";
+    std::string r = request(url, 2, &size, nullptr, 0);
+    if (r != "OK") return r;
+    std::string file = url.substr(0, url.find('?'));
+    file = decode(file.substr(file.rfind('/') + 1));
+    return "OK " + file.substr(0, 200) + " - " + std::to_string(size / 1048576) + " MB";
+}
+
+static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
+    return request(url, 0, nullptr, out, 4096) == "OK";
 }
 
 static int loadModule(const char* file) {
@@ -360,6 +333,9 @@ static std::string install(const std::string& url, long long size) {
     if (ret) return hexError("register", ret);
     ret = start(task);
     if (ret) return hexError("start", ret);
+    if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
+        symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
+    gTask = task;
     return "install started - check Notifications";
 }
 
@@ -466,26 +442,57 @@ int main(int, char**) {
     const int s = 600 / (qr.getSize() + 8), size = qr.getSize() * s;
     const int qx = 1500 - size / 2, qy = 540 - size / 2;
 
+    Uint32 frame = 0, lastPoll = 0;
+    int shownTask = -1;
+    unsigned long done = 0, total = 0;
+    double speed = 0;
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
         size_t count;
         { std::lock_guard<std::mutex> lock(queueLock); count = queue.size(); }
-        Uint32 t = SDL_GetTicks();
+        Uint32 now = SDL_GetTicks();
+        frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        for (int i = 0; i < 90; i++) {
-            int w = 3 + i % 5;
-            int x = (i * 397) % 1920;
-            int y = 1080 - int((t / (12 + i % 9) + i * 211) % 1090);
-            box(r, x, y, w, w, 0, 60 + (i * 37) % 160, 20);
+        for (int i = 0; i < 120; i++) {
+            int w = 5 + i % 9;
+            int x = (i * 397 + frame * (1 + i % 3)) % 1920;
+            int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
+            box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
         }
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
         }
-        for (int i = 0; i < 8; i++) {
-            bool used = i < (int)count;
-            box(r, 140, 500 + i * 65, 860, 48, used ? 0 : 20, used ? 150 : 30, used ? 40 : 22);
+        int task = gTask;
+        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; lastPoll = now; }
+        if (task >= 0 && gProgress && now - lastPoll >= 1000) {
+            BgftProgress p;
+            memset(&p, 0, sizeof(p));
+            if (gProgress(task, &p) == 0) {
+                if (p.transferred >= done)
+                    speed = (p.transferred - done) / 1048576.0 * 1000 / (now - lastPoll);
+                done = p.transferred;
+                total = p.length;
+            }
+            lastPoll = now;
+        }
+        if (task >= 0) {
+            int pct = total ? (int)(done * 100.0 / total) : 0;
+            if (pct > 100) pct = 100;
+            char line[64];
+            text(r, 140, 520, 24, std::to_string(pct) + "%");
+            box(r, 140, 680, 860, 60, 30, 50, 35);
+            box(r, 140, 680, 860 * pct / 100, 60, 0, 220, 70);
+            snprintf(line, sizeof(line), "%.1f MB/S", speed);
+            text(r, 140, 780, 12, line);
+            snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
+            text(r, 140, 870, 12, line);
+        } else {
+            for (int i = 0; i < 8; i++) {
+                bool used = i < (int)count;
+                box(r, 140, 500 + i * 65, 860, 48, used ? 0 : 20, used ? 150 : 30, used ? 40 : 22);
+            }
         }
         if (online) {
             box(r, qx - 4 * s, qy - 4 * s, size + 8 * s, size + 8 * s, 255, 255, 255);
