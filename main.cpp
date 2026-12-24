@@ -43,6 +43,13 @@ struct BgftProgress {
     char spare[64];
 };
 static std::atomic<int> gTask(-1);
+static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
+static std::string gName;
+static std::mutex nameLock;
+static void setName(const std::string& n) {
+    std::lock_guard<std::mutex> lock(nameLock);
+    gName = n;
+}
 static int (*gProgress)(int, BgftProgress*) = nullptr;
 
 // إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
@@ -68,13 +75,17 @@ static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B
     SDL_RenderFillRect(r, &rc);
 }
 
-// خط صغير 3x5 للأرقام والوحدات
+// خط صغير 3x5
 static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
-    static const char* chars = "0123456789.%MB/S";
+    static const char* chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.%/-:";
     static const unsigned short bits[] = {
-        0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249,
-        0x7BEF, 0x7BCF, 0x0002, 0x52A5, 0x5FED, 0x6BAE, 0x12A4, 0x388E};
+        075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717,
+        025755, 065656, 034443, 065556, 074647, 074644, 034553, 055755, 072227, 011152,
+        055655, 044447, 057755, 065555, 025552, 065644, 025563, 065655, 034216, 072222,
+        055557, 055552, 055775, 055255, 055222, 071247, 000002, 051245, 011244, 000700,
+        002020};
     for (char ch : t) {
+        if (ch >= 'a' && ch <= 'z') ch -= 32;
         const char* p = ch ? strchr(chars, ch) : nullptr;
         if (p)
             for (int i = 0; i < 15; i++)
@@ -175,20 +186,24 @@ static bool httpInit() {
 
 // method: 0 = GET, 2 = HEAD
 static std::string request(const std::string& url, int method, long long* size,
-                           unsigned char* out, size_t want) {
+                           unsigned char* out, size_t want,
+                           unsigned long long from = 0) {
     if (!httpInit()) return "http init failed";
     int c = hConn(hTemplate, url.c_str(), 0);
     if (c < 0) return "connect failed";
     int q = hReq(c, method, url.c_str(), 0);
     std::string result = "request failed";
     if (q >= 0) {
-        if (out) hHeader(q, "Range", "bytes=0-4095", 0);
+        if (out) {
+            std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(from + want - 1);
+            hHeader(q, "Range", range.c_str(), 0);
+        }
         int ret = hSend(q, nullptr, 0), code = 0;
         if (ret < 0) {
             char m[48];
             snprintf(m, sizeof(m), "send failed 0x%08X", (unsigned)ret);
             result = m;
-        } else if (hStatus(q, &code) < 0 || (code != 200 && code != 206)) {
+        } else if (hStatus(q, &code) < 0 || (code != 206 && (code != 200 || from != 0))) {
             result = "server code " + std::to_string(code);
         } else {
             result = "OK";
@@ -238,6 +253,36 @@ static int loadModule(const char* file) {
     return h;
 }
 
+static unsigned int be32(const unsigned char* p) {
+    return ((unsigned)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+}
+static unsigned int le32(const unsigned char* p) {
+    return ((unsigned)p[3] << 24) | (p[2] << 16) | (p[1] << 8) | p[0];
+}
+
+// يقرأ اسم اللعبة من param.sfo داخل ملف PKG
+static std::string pkgTitle(const std::string& url, const unsigned char* h) {
+    static unsigned char t[8192], f[4096];
+    unsigned int count = be32(h + 0x10), table = be32(h + 0x18);
+    if (count == 0 || count > 256) return "";
+    if (request(url, 0, nullptr, t, count * 32, table) != "OK") return "";
+    for (unsigned int i = 0; i < count; i++) {
+        const unsigned char* e = t + i * 32;
+        if (be32(e) != 0x1000) continue;
+        unsigned int off = be32(e + 16), len = be32(e + 20);
+        if (len < 20 || len > sizeof(f)) return "";
+        if (request(url, 0, nullptr, f, len, off) != "OK" || memcmp(f, "\0PSF", 4) != 0) return "";
+        unsigned int keys = le32(f + 8), data = le32(f + 12), n = le32(f + 16);
+        for (unsigned int k = 0; k < n && 20 + (k + 1) * 16 <= len; k++) {
+            const unsigned char* x = f + 20 + k * 16;
+            unsigned int key = keys + (x[0] | (x[1] << 8)), size = le32(x + 4), at = data + le32(x + 12);
+            if (key + 6 <= len && memcmp(f + key, "TITLE", 6) == 0 && at < len && size <= len - at)
+                return std::string((const char*)f + at, strnlen((const char*)f + at, size));
+        }
+    }
+    return "";
+}
+
 static std::string hexError(const char* step, int code) {
     char msg[128];
     snprintf(msg, sizeof(msg), "install: %s failed 0x%08X", step, (unsigned)code);
@@ -247,9 +292,14 @@ static std::string hexError(const char* step, int code) {
 // يسجّل مهمة تنزيل وتثبيت لدى نظام PS4 (نفس طريقة Remote Package Installer)
 static std::string install(const std::string& url, long long size) {
     static unsigned char h[4096];
-    if (size <= 0) return "install: unknown size";
     if (!readPkgHeader(url, h)) return "install: cannot read PKG header";
     if (memcmp(h, "\x7f" "CNT", 4) != 0) return "install: not a PKG file";
+    // إذا السيرفر ما أرسل الحجم ناخذه من ترويسة PKG
+    if (size <= 0)
+        size = ((long long)be32(h + 0x430) << 32) | be32(h + 0x434);
+    if (size <= 0) return "install: unknown size";
+    std::string name = pkgTitle(url, h);
+    if (!name.empty()) setName(name);
     int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
     if (type != 0x1A) return "install: only apps and games (GD) for now";
     static char contentId[37], title[37];
@@ -349,9 +399,18 @@ static void checker() {
         }
         if (url.empty()) { usleep(200000); continue; }
         long long size = 0;
+        std::string file = url.substr(0, url.find('?'));
+        setName(decode(file.substr(file.rfind('/') + 1)));
+        gTask = -1;
+        gState = 1;
         std::string result = checkLink(url, size);
         notify(result.c_str());
-        if (result.compare(0, 3, "OK ") == 0) notify(install(url, size).c_str());
+        if (result.compare(0, 3, "OK ") == 0) {
+            std::string answer = install(url, size);
+            notify(answer.c_str());
+            if (gTask >= 0) gState = 2;
+            else { setName(answer); gState = 4; }
+        } else { setName(result); gState = 4; }
         done++;
     }
 }
@@ -449,8 +508,6 @@ int main(int, char**) {
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
-        size_t count;
-        { std::lock_guard<std::mutex> lock(queueLock); count = queue.size(); }
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
@@ -464,9 +521,9 @@ int main(int, char**) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
         }
-        int task = gTask;
+        int task = gTask, state = gState;
         if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; lastPoll = now; }
-        if (task >= 0 && gProgress && now - lastPoll >= 1000) {
+        if (state == 2 && task >= 0 && gProgress && now - lastPoll >= 1000) {
             BgftProgress p;
             memset(&p, 0, sizeof(p));
             if (gProgress(task, &p) == 0) {
@@ -474,25 +531,39 @@ int main(int, char**) {
                     speed = (p.transferred - done) / 1048576.0 * 1000 / (now - lastPoll);
                 done = p.transferred;
                 total = p.length;
+                if (p.errorResult) {
+                    char m[32];
+                    snprintf(m, sizeof(m), "ERROR 0x%08X", (unsigned)p.errorResult);
+                    setName(m);
+                    gState = 4;
+                } else if (total && done >= total) {
+                    gState = 3;
+                    notify("download complete");
+                }
             }
             lastPoll = now;
         }
-        if (task >= 0) {
-            int pct = total ? (int)(done * 100.0 / total) : 0;
+        if (state != 0) {
+            std::string name;
+            { std::lock_guard<std::mutex> lock(nameLock); name = gName; }
+            static const char* labels[] = {"", "CHECKING", "DOWNLOADING", "DONE", "FAILED"};
+            text(r, 140, 480, 10, name.substr(0, 24));
+            text(r, 140, 560, 14, labels[state]);
+            int pct = state == 3 ? 100 : total ? (int)(done * 100.0 / total) : 0;
             if (pct > 100) pct = 100;
-            char line[64];
-            text(r, 140, 520, 24, std::to_string(pct) + "%");
-            box(r, 140, 680, 860, 60, 30, 50, 35);
-            box(r, 140, 680, 860 * pct / 100, 60, 0, 220, 70);
-            snprintf(line, sizeof(line), "%.1f MB/S", speed);
-            text(r, 140, 780, 12, line);
-            snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
-            text(r, 140, 870, 12, line);
-        } else {
-            for (int i = 0; i < 8; i++) {
-                bool used = i < (int)count;
-                box(r, 140, 500 + i * 65, 860, 48, used ? 0 : 20, used ? 150 : 30, used ? 40 : 22);
+            text(r, 140, 660, 24, std::to_string(pct) + "%");
+            box(r, 140, 810, 860, 60, 30, 50, 35);
+            box(r, 140, 810, 860 * pct / 100, 60, 0, 220, 70);
+            if (state == 2) {
+                char line[64];
+                snprintf(line, sizeof(line), "%.1f MB/S", speed);
+                text(r, 140, 900, 12, line);
+                snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
+                text(r, 140, 975, 12, line);
             }
+        } else {
+            for (int i = 0; i < 8; i++)
+                box(r, 140, 500 + i * 65, 860, 48, 20, 30, 22);
         }
         if (online) {
             box(r, qx - 4 * s, qy - 4 * s, size + 8 * s, size + 8 * s, 255, 255, 255);
