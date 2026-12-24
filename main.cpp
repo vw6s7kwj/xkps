@@ -245,6 +245,14 @@ static bool httpInit() {
     int (*headerMax)(int, size_t);
     if (hTemplate >= 0 && symbol(http, "sceHttpSetResponseHeaderMaxSize", headerMax))
         headerMax(hTemplate, 64 * 1024);
+    // نتبع تحويلات الروابط (301/302)
+    int (*redirect)(int, int);
+    if (hTemplate >= 0 && symbol(http, "sceHttpSetAutoRedirect", redirect))
+        redirect(hTemplate, 1);
+    // شهادات PS4 قديمة: بدون هذا تفشل كثير من روابط https
+    int (*noCheck)(int, uint32_t);
+    if (hTemplate >= 0 && symbol(http, "sceHttpsDisableOption", noCheck))
+        noCheck(hTemplate, 0x3D);
     return hTemplate >= 0;
 }
 
