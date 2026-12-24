@@ -15,10 +15,13 @@ jobs:
           ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
       - name: Build
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          url=$(curl -sfL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | jq -r '[.assets[].browser_download_url | select(endswith(".tar.gz"))][0]')
-          mkdir /tmp/oo && curl -sfL "$url" | tar xz -C /tmp/oo
+          url=$(curl -sSfL --retry 3 -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | jq -r '[.assets[].browser_download_url | select(endswith(".tar.gz"))][0]')
+          echo "Toolchain: $url"
+          mkdir /tmp/oo && curl -sSfL --retry 3 "$url" | tar xz -C /tmp/oo
           export OO_PS4_TOOLCHAIN=$(dirname "$(find /tmp/oo -type d -name samples | head -1)")
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
           chmod -R +x $OO_PS4_TOOLCHAIN/bin/linux
@@ -27,8 +30,8 @@ jobs:
           find "$src" -name '*.cpp' -delete
           cp main.cpp "$src/"
           qr=https://raw.githubusercontent.com/nayuki/QR-Code-generator/v1.8.0/cpp
-          curl -sfL $qr/qrcodegen.cpp -o "$src/qrcodegen.cpp"
-          curl -sfL $qr/qrcodegen.hpp -o "$src/qrcodegen.hpp"
+          curl -sSfL --retry 3 $qr/qrcodegen.cpp -o "$src/qrcodegen.cpp"
+          curl -sSfL --retry 3 $qr/qrcodegen.hpp -o "$src/qrcodegen.hpp"
           cd "$(dirname "$(find "$sample" -name Makefile | head -1)")"
           sed -i 's/^TITLE *:*=.*/TITLE := XKPS/' Makefile
           sed -i 's/^COMMONFILES.*/COMMONFILES :=/' Makefile
@@ -44,6 +47,7 @@ jobs:
           make
           mkdir -p $GITHUB_WORKSPACE/out
           find "$sample" -name '*.pkg' -exec cp {} $GITHUB_WORKSPACE/out/ \;
+          # ui.h must be next to main.cpp
       - uses: actions/upload-artifact@v4
         with:
           name: xkps-pkg
