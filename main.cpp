@@ -46,8 +46,6 @@ static std::atomic<int> gTask(-1);
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
-static std::atomic<int> gCmd(0);   // 'p' إيقاف مؤقت، 'r' استئناف، 'x' إلغاء
-static int (*gPause)(int), (*gResume)(int), (*gStop)(int), (*gRemove)(int);
 static std::vector<unsigned char> gIcon;   // صورة icon0.png
 static std::atomic<int> gIconVer(0);
 static void setIcon(const std::vector<unsigned char>& d) {
@@ -103,6 +101,7 @@ static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
         {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
         {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
         {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
+        {'@', {0x32, 0x49, 0x79, 0x41, 0x3E}},
         {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
         {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
         {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
@@ -148,6 +147,32 @@ static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
         }
         x += 6 * px;
     }
+}
+
+// مثلث ممتلئ
+static void triangle(SDL_Renderer* r, int x1, int y1, int x2, int y2, int x3, int y3,
+                     int R, int G, int B) {
+    auto side = [](int ax, int ay, int bx, int by, int px, int py) {
+        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    };
+    for (int y = SDL_min(y1, SDL_min(y2, y3)); y <= SDL_max(y1, SDL_max(y2, y3)); y++)
+        for (int x = SDL_min(x1, SDL_min(x2, x3)); x <= SDL_max(x1, SDL_max(x2, x3)); x++) {
+            int a = side(x1, y1, x2, y2, x, y), b = side(x2, y2, x3, y3, x, y),
+                c = side(x3, y3, x1, y1, x, y);
+            if ((a >= 0 && b >= 0 && c >= 0) || (a <= 0 && b <= 0 && c <= 0))
+                box(r, x, y, 1, 1, R, G, B);
+        }
+}
+
+// شعار تلجرام: دائرة زرقاء وطيارة ورقية، القطر 56
+static void telegramLogo(SDL_Renderer* r, int x, int y) {
+    for (int dy = -28; dy < 28; dy++) {
+        int w = 0;
+        while ((w + 1) * (w + 1) + dy * dy <= 28 * 28) w++;
+        box(r, x + 28 - w, y + 28 + dy, 2 * w, 1, 34, 158, 217);
+    }
+    triangle(r, x + 10, y + 27, x + 44, y + 14, x + 37, y + 43, 255, 255, 255);
+    triangle(r, x + 21, y + 32, x + 39, y + 19, x + 25, y + 43, 205, 230, 245);
 }
 
 static std::string localIp() {
@@ -243,8 +268,6 @@ static bool httpInit() {
 static std::string request(const std::string& url, int method, long long* size,
                            unsigned char* out, size_t want,
                            unsigned long long from = 0) {
-    static std::mutex httpLock;
-    std::lock_guard<std::mutex> guard(httpLock);
     if (!httpInit()) return "http init failed";
     int c = hConn(hTemplate, url.c_str(), 0);
     if (c < 0) return "connect failed";
@@ -459,52 +482,19 @@ static std::string install(const std::string& url, long long size) {
     if (ret) return hexError("start", ret);
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
-    if (!symbol(bgft, "sceBgftServiceDownloadPauseTask", gPause))
-        symbol(bgft, "sceBgftServiceIntDownloadPauseTask", gPause);
-    if (!symbol(bgft, "sceBgftServiceDownloadResumeTask", gResume))
-        symbol(bgft, "sceBgftServiceIntDownloadResumeTask", gResume);
-    if (!symbol(bgft, "sceBgftServiceDownloadStopTask", gStop))
-        symbol(bgft, "sceBgftServiceIntDownloadStopTask", gStop);
-    if (!symbol(bgft, "sceBgftServiceDownloadUnregisterTask", gRemove))
-        symbol(bgft, "sceBgftServiceIntDownloadUnregisterTask", gRemove);
     gTask = task;
     return "install started - check Notifications";
 }
 
-static void cancelTask() {
-    int task = gTask, state = gState;
-    if (task >= 0 && (state == 2 || state == 5)) {
-        int a = gStop ? gStop(task) : -1;
-        int b = gRemove ? gRemove(task) : -1;
-        if (a && b) notify("cancel failed - use Notifications");
-    }
-    gTask = -1;
-    gState = 0;
-}
-
-static void command(int c) {
-    int task = gTask, state = gState;
-    if (c == 'x') cancelTask();
-    else if (c == 'p' && state == 2 && task >= 0) {
-        if (gPause && gPause(task) == 0) gState = 5;
-        else notify("pause failed");
-    } else if (c == 'r' && state == 5 && task >= 0) {
-        if (gResume && gResume(task) == 0) gState = 2;
-        else notify("resume failed");
-    }
-}
-
 static void checker() {
+    size_t done = 0;
     for (;;) {
-        int c = gCmd.exchange(0);
-        if (c) command(c);
         std::string url;
         {
             std::lock_guard<std::mutex> lock(queueLock);
-            if (!queue.empty()) { url = queue.back(); queue.clear(); }
+            if (done < queue.size()) url = queue[done];
         }
         if (url.empty()) { usleep(200000); continue; }
-        cancelTask();   // الرابط الجديد يلغي القديم
         long long size = 0;
         std::string file = url.substr(0, url.find('?'));
         setName(decode(file.substr(file.rfind('/') + 1)));
@@ -519,6 +509,7 @@ static void checker() {
             if (gTask >= 0) gState = 2;
             else { setName(answer); gState = 4; }
         } else { setName(result); gState = 4; }
+        done++;
     }
 }
 
@@ -548,31 +539,15 @@ static void serve(int server) {
         return;
     }
     std::string msg;
-    const std::string back = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    if (req.compare(0, 8, "GET /?c=") == 0 && req.size() > 8) {
-        gCmd = req[8];
-        send(c, back.data(), back.size(), 0);
-        close(c);
-        return;
-    }
     if (req.compare(0, 7, "GET /?u") == 0) {
         size_t a = req.find('='), b = req.find(' ', 4);
         if (a != std::string::npos && b != std::string::npos && b > a) {
             std::string url = decode(req.substr(a + 1, b - a - 1));
-            unsigned char head[4096];
-            std::string why = "bad link";
-            if (url.compare(0, 4, "http") == 0)
-                why = request(url, 0, nullptr, head, sizeof(head));
-            if (why == "OK" && memcmp(head, "\x7f" "CNT", 4) != 0) why = "not a PKG file";
-            if (why == "OK") {
-                std::lock_guard<std::mutex> lock(queueLock);
-                queue.clear();
+            std::lock_guard<std::mutex> lock(queueLock);
+            if (url.compare(0, 4, "http") == 0 && queue.size() < 8) {
                 queue.push_back(url);
-                send(c, back.data(), back.size(), 0);
-                close(c);
-                return;
-            }
-            msg = "<p style='color:#f55'>مرفوض: الرابط مو ملف PKG مباشر (" + why + ")</p>";
+                msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
+            } else msg = "<p>رابط غير صالح أو القائمة ممتلئة</p>";
         }
     }
     std::string page =
@@ -581,10 +556,7 @@ static void serve(int server) {
         "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
         "<h1>XKPS</h1><form><input name=u type=url required placeholder='ضع هنا رابط PKG' "
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
-        "إرسال</button></form>" + msg +
-        "<p><a style='color:#fff;font-size:22px' href='/?c=p'>⏸ إيقاف مؤقت</a></p>"
-        "<p><a style='color:#fff;font-size:22px' href='/?c=r'>▶ استئناف</a></p>"
-        "<p><a style='color:#f55;font-size:22px' href='/?c=x'>✖ إلغاء التحميل</a></p>";
+        "إرسال</button></form>" + msg;
     send(c, page.data(), page.size(), 0);
     close(c);
 }
@@ -639,6 +611,12 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
+        for (int i = 0; i < 120; i++) {
+            int w = 5 + i % 9;
+            int x = (i * 397 + frame * (1 + i % 3)) % 1920;
+            int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
+            box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
+        }
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
@@ -674,10 +652,10 @@ int main(int, char**) {
             }
             lastPoll = now;
         }
-        if (state != 0) {
+        {   // لوحة التحميل ظاهرة دائمًا
             std::string name;
             { std::lock_guard<std::mutex> lock(nameLock); name = gName; }
-            static const char* labels[] = {"", "CHECKING", "DOWNLOADING", "DONE", "FAILED", "PAUSED"};
+            static const char* labels[] = {"READY", "CHECKING", "DOWNLOADING", "DONE", "FAILED"};
             double pct = state == 3 ? 100 : total ? done * 100.0 / total : 0;
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
@@ -686,8 +664,7 @@ int main(int, char**) {
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
             box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
-            SDL_Texture* pic = icon ? icon : logo;
-            if (pic) SDL_RenderCopy(r, pic, nullptr, &ir);
+            if (icon) SDL_RenderCopy(r, icon, nullptr, &ir);
             box(r, 140, 900, 340, 26, 255, 255, 255);
             box(r, 143, 903, 334, 20, 20, 30, 60);
             int fill = (int)(328 * shown / 100);
@@ -696,17 +673,18 @@ int main(int, char**) {
                 box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
             text(r, 530, 560, 5, labels[state]);
             text(r, 530, 630, 16, std::to_string((int)shown) + "%");
-            if (state == 2) {
+            if (state == 0 || state == 2) {
                 char line[64];
                 snprintf(line, sizeof(line), "%.1f MB/S", speed);
                 text(r, 530, 780, 5, line);
                 snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
                 text(r, 530, 840, 4, line);
             }
-        } else {
-            for (int i = 0; i < 8; i++)
-                box(r, 140, 500 + i * 65, 860, 48, 20, 30, 22);
         }
+        // قناة تلجرام تحت الباركود
+        const int ty = qy + size + 4 * s + 36;
+        telegramLogo(r, 1258, ty);
+        text(r, 1334, ty + 14, 4, "@PlayStationps4as");
         if (online) {
             box(r, qx - 4 * s, qy - 4 * s, size + 8 * s, size + 8 * s, 255, 255, 255);
             for (int y = 0; y < qr.getSize(); y++)
