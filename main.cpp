@@ -2437,6 +2437,7 @@ static void videoOpen(SDL_Renderer* r) {
     videoData = b64(kVideo, sizeof(kVideo) / sizeof(*kVideo));
     videoTex = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGB565,
                                  SDL_TEXTUREACCESS_STREAMING, VW, VH);
+    notify(videoTex ? "video ready" : (std::string("video error: ") + SDL_GetError()).c_str());
 }
 
 // يرجع false إذا فشل الفيديو، فتظهر الخلفية القديمة
@@ -2457,18 +2458,33 @@ static bool videoDraw(SDL_Renderer* r, Uint32 now) {
         memcpy(&len, &videoData[pos], 4);
         pos += 4;
         if (len > videoData.size() - pos ||
-            !inflateRaw(&videoData[pos], len, delta.data(), delta.size())) return false;
+            !inflateRaw(&videoData[pos], len, delta.data(), delta.size())) {
+            notify("video decode failed");
+            SDL_DestroyTexture(videoTex);
+            videoTex = nullptr;
+            return false;
+        }
         pos += len;
         for (int i = 0; i < VW * VH; i++) {
             frame[i] ^= delta[i];
             const unsigned char* c = &pal[frame[i] * 3];
             pixels[i] = ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3);
         }
-        SDL_UpdateTexture(videoTex, nullptr, pixels.data(), VW * 2);
+        if (SDL_UpdateTexture(videoTex, nullptr, pixels.data(), VW * 2) != 0) {
+            notify((std::string("video update: ") + SDL_GetError()).c_str());
+            SDL_DestroyTexture(videoTex);
+            videoTex = nullptr;
+            return false;
+        }
         have = true;
         last = now;
     }
-    SDL_RenderCopy(r, videoTex, nullptr, nullptr);
+    if (SDL_RenderCopy(r, videoTex, nullptr, nullptr) != 0) {
+        notify((std::string("video draw: ") + SDL_GetError()).c_str());
+        SDL_DestroyTexture(videoTex);
+        videoTex = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -2504,7 +2520,7 @@ static void musicStart() {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v5");
+    notify("1 start v6 video");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
