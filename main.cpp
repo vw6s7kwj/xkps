@@ -46,6 +46,8 @@ static std::atomic<int> gTask(-1);
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
+static std::atomic<int> gCmd(0);   // 'p' إيقاف مؤقت، 'r' استئناف، 'x' إلغاء
+static int (*gPause)(int), (*gResume)(int), (*gStop)(int), (*gRemove)(int);
 static std::vector<unsigned char> gIcon;   // صورة icon0.png
 static std::atomic<int> gIconVer(0);
 static void setIcon(const std::vector<unsigned char>& d) {
@@ -455,19 +457,52 @@ static std::string install(const std::string& url, long long size) {
     if (ret) return hexError("start", ret);
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
+    if (!symbol(bgft, "sceBgftServiceDownloadPauseTask", gPause))
+        symbol(bgft, "sceBgftServiceIntDownloadPauseTask", gPause);
+    if (!symbol(bgft, "sceBgftServiceDownloadResumeTask", gResume))
+        symbol(bgft, "sceBgftServiceIntDownloadResumeTask", gResume);
+    if (!symbol(bgft, "sceBgftServiceDownloadStopTask", gStop))
+        symbol(bgft, "sceBgftServiceIntDownloadStopTask", gStop);
+    if (!symbol(bgft, "sceBgftServiceDownloadUnregisterTask", gRemove))
+        symbol(bgft, "sceBgftServiceIntDownloadUnregisterTask", gRemove);
     gTask = task;
     return "install started - check Notifications";
 }
 
+static void cancelTask() {
+    int task = gTask, state = gState;
+    if (task >= 0 && (state == 2 || state == 5)) {
+        int a = gStop ? gStop(task) : -1;
+        int b = gRemove ? gRemove(task) : -1;
+        if (a && b) notify("cancel failed - use Notifications");
+    }
+    gTask = -1;
+    gState = 0;
+}
+
+static void command(int c) {
+    int task = gTask, state = gState;
+    if (c == 'x') cancelTask();
+    else if (c == 'p' && state == 2 && task >= 0) {
+        if (gPause && gPause(task) == 0) gState = 5;
+        else notify("pause failed");
+    } else if (c == 'r' && state == 5 && task >= 0) {
+        if (gResume && gResume(task) == 0) gState = 2;
+        else notify("resume failed");
+    }
+}
+
 static void checker() {
-    size_t done = 0;
     for (;;) {
+        int c = gCmd.exchange(0);
+        if (c) command(c);
         std::string url;
         {
             std::lock_guard<std::mutex> lock(queueLock);
-            if (done < queue.size()) url = queue[done];
+            if (!queue.empty()) { url = queue.back(); queue.clear(); }
         }
         if (url.empty()) { usleep(200000); continue; }
+        cancelTask();   // الرابط الجديد يلغي القديم
         long long size = 0;
         std::string file = url.substr(0, url.find('?'));
         setName(decode(file.substr(file.rfind('/') + 1)));
@@ -482,7 +517,6 @@ static void checker() {
             if (gTask >= 0) gState = 2;
             else { setName(answer); gState = 4; }
         } else { setName(result); gState = 4; }
-        done++;
     }
 }
 
@@ -512,15 +546,26 @@ static void serve(int server) {
         return;
     }
     std::string msg;
+    const std::string back = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if (req.compare(0, 8, "GET /?c=") == 0 && req.size() > 8) {
+        gCmd = req[8];
+        send(c, back.data(), back.size(), 0);
+        close(c);
+        return;
+    }
     if (req.compare(0, 7, "GET /?u") == 0) {
         size_t a = req.find('='), b = req.find(' ', 4);
         if (a != std::string::npos && b != std::string::npos && b > a) {
             std::string url = decode(req.substr(a + 1, b - a - 1));
             std::lock_guard<std::mutex> lock(queueLock);
-            if (url.compare(0, 4, "http") == 0 && queue.size() < 8) {
+            if (url.compare(0, 4, "http") == 0) {
+                queue.clear();
                 queue.push_back(url);
-                msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
-            } else msg = "<p>رابط غير صالح أو القائمة ممتلئة</p>";
+                send(c, back.data(), back.size(), 0);
+                close(c);
+                return;
+            }
+            msg = "<p>رابط غير صالح</p>";
         }
     }
     std::string page =
@@ -529,7 +574,10 @@ static void serve(int server) {
         "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
         "<h1>XKPS</h1><form><input name=u type=url required placeholder='ضع هنا رابط PKG' "
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
-        "إرسال</button></form>" + msg;
+        "إرسال</button></form>" + msg +
+        "<p><a style='color:#fff;font-size:22px' href='/?c=p'>⏸ إيقاف مؤقت</a></p>"
+        "<p><a style='color:#fff;font-size:22px' href='/?c=r'>▶ استئناف</a></p>"
+        "<p><a style='color:#f55;font-size:22px' href='/?c=x'>✖ إلغاء التحميل</a></p>";
     send(c, page.data(), page.size(), 0);
     close(c);
 }
@@ -584,12 +632,6 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        for (int i = 0; i < 120; i++) {
-            int w = 5 + i % 9;
-            int x = (i * 397 + frame * (1 + i % 3)) % 1920;
-            int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
-            box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
-        }
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
@@ -628,7 +670,7 @@ int main(int, char**) {
         if (state != 0) {
             std::string name;
             { std::lock_guard<std::mutex> lock(nameLock); name = gName; }
-            static const char* labels[] = {"", "CHECKING", "DOWNLOADING", "DONE", "FAILED"};
+            static const char* labels[] = {"", "CHECKING", "DOWNLOADING", "DONE", "FAILED", "PAUSED"};
             double pct = state == 3 ? 100 : total ? done * 100.0 / total : 0;
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
