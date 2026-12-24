@@ -503,6 +503,16 @@ static std::string install(const std::string& url, long long size) {
 
     int task = -1;
     ret = reg(&params, &task);
+    // ملفات fPKG ممكن يرفضها التسجيل العادي (0x80990004) فنجرب تسجيل الـ debug
+    if ((unsigned)ret == 0x80990004u) {
+        int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
+        if (symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug) ||
+            symbol(bgft, "sceBgftServiceDebugDownloadRegisterPkg", regDebug)) {
+            task = -1;
+            ret = regDebug(&params, &task);
+            if (ret && (unsigned)ret != 0x80990088u) return hexError("debug register", ret);
+        }
+    }
     if ((unsigned)ret == 0x80990088u) return "install: already installed";
     if (ret) return hexError("register", ret);
     ret = start(task);
@@ -689,14 +699,14 @@ int main(int, char**) {
         if (covers.empty()) {
             for (int i = 0; i < 120; i++) {
                 int w = 5 + i % 9;
-                int x = (i * 397 + frame * (1 + i % 3)) % 1920;
-                int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
+                int x = (i * 397) % 1920;
+                int y = (i * 211) % 1080;
                 box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
             }
         } else {
             for (int i = 0; i < 24; i++) {
-                int col = i % 8, move = (int)(frame * (1 + col % 2) + col * 137 + (i / 8) * 430) % 1290;
-                SDL_Rect d = {col * 244 - 10, col % 2 ? move - 240 : 1050 - move, 230, 230};
+                int col = i % 8, row = i / 8;
+                SDL_Rect d = {col * 244 - 10, row * 360 + 60, 230, 230};
                 SDL_RenderCopy(r, covers[i % covers.size()], nullptr, &d);
             }
         }
