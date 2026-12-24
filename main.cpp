@@ -524,6 +524,8 @@ static std::string install(const std::string& url, long long size) {
     int (*start)(int) = nullptr;
     int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
     symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
+    int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
+    symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug);
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
@@ -586,8 +588,20 @@ static std::string install(const std::string& url, long long size) {
     // أولاً: تحميل واحد في خلفية النظام. إذا فشل التسجيل نحمل الملف ثم نثبته
     int task = -1;
     ret = regUrl ? regUrl(&params, &task) : -1;
-    if (ret && (unsigned)ret != 0x80990088u) {
+    // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
+    if (ret && (unsigned)ret != 0x80990088u && regDebug) {
         notify(hexError("direct register", ret).c_str());
+        task = -1;
+        ret = regDebug(&params, &task);
+        if (ret && (unsigned)ret != 0x80990088u) {
+            notify(hexError("debug register", ret).c_str());
+            params.contentUrl = url.c_str();
+            task = -1;
+            ret = regDebug(&params, &task);
+        }
+    }
+    if (ret && (unsigned)ret != 0x80990088u) {
+        notify(hexError("url register", ret).c_str());
         static std::string file;
         file = std::string("/user/data/xkps_") + contentId + ".pkg";
         std::string got = downloadFile(url, size, file);
