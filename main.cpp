@@ -762,6 +762,97 @@ static void upload(int c, const std::string& req) {
     busy = false;
 }
 
+// ===== الخلفية والأغنية =====
+static const int BG_FRAMES = 126, BG_FPS = 12;
+// تُقرأ كلها للذاكرة عند التشغيل، لأن مسار /app0 يتغير بعد فك الـ sandbox
+static std::vector<unsigned char> gFrames[BG_FRAMES], gWebVideo, gWebMusic;
+static std::vector<unsigned char> readAll(const std::string& path) {
+    std::vector<unsigned char> d;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return d;
+    unsigned char b[65536];
+    size_t n;
+    while ((n = fread(b, 1, sizeof(b), f)) > 0) d.insert(d.end(), b, b + n);
+    fclose(f);
+    return d;
+}
+
+static std::mutex bgLock;
+static SDL_Surface* bgNext = nullptr;
+// فك صور JPG في thread مستقل حتى لا تتأخر الواجهة
+static void bgDecoder() {
+    Uint32 start = SDL_GetTicks();
+    int last = -1;
+    for (;;) {
+        int i = (int)((unsigned long long)(SDL_GetTicks() - start) * BG_FPS / 1000 % BG_FRAMES);
+        if (i == last || gFrames[i].empty()) { SDL_Delay(5); continue; }
+        last = i;
+        SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(gFrames[i].data(), gFrames[i].size()), 1);
+        if (!raw) { notify(IMG_GetError()); return; }
+        SDL_Surface* s = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
+        SDL_FreeSurface(raw);
+        std::lock_guard<std::mutex> lock(bgLock);
+        if (bgNext) SDL_FreeSurface(bgNext);
+        bgNext = s;
+    }
+}
+
+// music.wav يجب أن يكون 48000Hz ستيريو 16-bit
+static void music() {
+    SDL_AudioSpec spec;
+    Uint8* data = nullptr;
+    Uint32 len = 0;
+    if (!SDL_LoadWAV("/app0/assets/music.wav", &spec, &data, &len)) { notify("music.wav missing"); return; }
+    if (spec.freq != 48000 || spec.channels != 2 || spec.format != AUDIO_S16LSB) { notify("music.wav wrong format"); return; }
+    int mod = loadModule("libSceAudioOut.sprx");
+    int (*init)();
+    int (*open)(int, int, int, uint32_t, uint32_t, uint32_t);
+    int (*output)(int, const void*);
+    if (!symbol(mod, "sceAudioOutInit", init) || !symbol(mod, "sceAudioOutOpen", open) ||
+        !symbol(mod, "sceAudioOutOutput", output)) return;
+    init();
+    int h = open(0xFF, 0, 0, 1024, 48000, 1);
+    if (h < 0) { notify("audio open failed"); return; }
+    static Uint8 block[4096];
+    Uint32 pos = 0;
+    for (;;) {
+        for (Uint32 i = 0; i < sizeof(block); i++) { block[i] = data[pos]; pos = (pos + 1) % len; }
+        output(h, block);
+    }
+}
+
+// لوحة شفافة حتى تبقى الكتابة واضحة فوق الخلفية
+static void panel(SDL_Renderer* r, int x, int y, int w, int h) {
+    SDL_Rect rc = {x, y, w, h};
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 12, 6, 165);
+    SDL_RenderFillRect(r, &rc);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
+// يرسل الفيديو والأغنية للمتصفح (مع Range حتى يعمل على الآيفون)
+static void sendMedia(int c, const std::string& req, const std::vector<unsigned char>& d, const char* type) {
+    size_t from = 0, to = d.empty() ? 0 : d.size() - 1;
+    size_t at = req.find("\r\nRange: bytes=");
+    if (at == std::string::npos) at = req.find("\r\nrange: bytes=");
+    if (at != std::string::npos) {
+        char* end = nullptr;
+        from = strtoull(req.c_str() + at + 15, &end, 10);
+        if (*end == '-' && end[1] >= '0' && end[1] <= '9') to = strtoull(end + 1, nullptr, 10);
+    }
+    if (!d.empty() && to >= d.size()) to = d.size() - 1;
+    if (d.empty() || from > to) {
+        const char* no = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sendAll(c, no, strlen(no));
+        return;
+    }
+    std::string h = at != std::string::npos ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
+        std::to_string(from) + "-" + std::to_string(to) + "/" + std::to_string(d.size()) + "\r\n" : "HTTP/1.1 200 OK\r\n";
+    h += std::string("Content-Type: ") + type + "\r\nAccept-Ranges: bytes\r\nContent-Length: " +
+         std::to_string(to - from + 1) + "\r\nConnection: close\r\n\r\n";
+    if (sendAll(c, h.data(), h.size())) sendAll(c, d.data() + from, to - from + 1);
+}
+
 static void handle(int c) {
     timeval tv = {1, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -798,41 +889,35 @@ static void handle(int c) {
         close(c);
         return;
     }
-    std::string msg;
-    if (req.compare(0, 7, "GET /?u") == 0) {
-        size_t a = req.find('='), b = req.find(' ', 4);
-        if (a != std::string::npos && b != std::string::npos && b > a) {
-            std::string raw = decode(req.substr(a + 1, b - a - 1)), url;
-            while (!raw.empty() && raw.front() == ' ') raw.erase(0, 1);
-            while (!raw.empty() && raw.back() == ' ') raw.pop_back();
-            for (char ch : raw) if (ch == ' ') url += "%20"; else url += ch;
-            if (!url.empty() && url.find("://") == std::string::npos) url = "http://" + url;
-            std::lock_guard<std::mutex> lock(queueLock);
-            if (url.compare(0, 4, "http") == 0 && queue.size() < 100) {
-                queue.push_back(url);
-                msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
-            } else msg = "<p>رابط غير صالح أو القائمة ممتلئة</p>";
-        }
-    }
+    if (req.compare(0, 11, "GET /bg.mp4") == 0) { sendMedia(c, req, gWebVideo, "video/mp4"); close(c); return; }
+    if (req.compare(0, 14, "GET /music.m4a") == 0) { sendMedia(c, req, gWebMusic, "audio/mp4"); close(c); return; }
     std::string page =
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
-        "<!doctype html><html dir=rtl><meta name=viewport content='width=device-width'>"
-        "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
-        "<h1>XKPS</h1><form><input name=u type=text required placeholder='ضع هنا رابط PKG' "
-        "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
-        "إرسال</button></form>" + msg +
-        R"HTML(<hr><h2>رفع ملف مباشر</h2>
-<input id=f type=file accept=.pkg style='width:100%'>
-<button onclick=up() style='width:100%;padding:14px;margin-top:12px'>رفع وتثبيت</button>
-<p id=s></p><script>
-function up(){var file=f.files[0];if(!file){s.textContent='اختر ملف';return}
-var x=new XMLHttpRequest();x.open('POST','/upload');
-x.upload.onprogress=function(e){s.textContent=Math.floor(e.loaded*100/e.total)+'%'};
-x.onload=function(){s.textContent=x.responseText};
-x.onerror=function(){s.textContent='انقطع الاتصال'};
-x.send(file)}
+        R"HTML(<!doctype html><html lang=ar dir=rtl><meta name=viewport content="width=device-width,initial-scale=1">
+<title>XKPS</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;flex-direction:column;justify-content:space-between;padding:20px;background:#06140c;color:#fff;font-family:sans-serif}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}
+h1{margin:0;font-size:44px;color:#4dff7c;text-shadow:0 2px 12px #000}
+header{display:flex;justify-content:space-between;align-items:center}
+main{background:rgba(3,18,9,.72);border:1px solid #4dff7c55;border-radius:22px;padding:20px;max-width:520px;width:100%;margin:auto auto 0}
+button,label{display:block;width:100%;padding:16px;border-radius:14px;font:inherit;text-align:center;border:1px solid #4dff7c;background:none;color:#fff;margin-top:12px;overflow-wrap:anywhere}
+#go{background:#4dff7c;color:#04210f;font-weight:bold}
+header button{width:auto;margin:0;padding:10px 16px;background:#0008}
+input{position:absolute;opacity:0;width:1px}progress{width:100%;margin-top:14px;accent-color:#4dff7c}
+</style><video src=/bg.mp4 autoplay muted loop playsinline></video><audio id=a src=/music.m4a loop></audio>
+<header><h1>XKPS</h1><button id=m>تشغيل الأغنية</button></header>
+<main><h2 style=margin:0>رفع ملف مباشر</h2><label><input id=f type=file accept=.pkg><span id=n>اختيار ملف PKG</span></label>
+<button id=go>رفع وتثبيت</button><progress id=p max=100 value=0 hidden></progress><p id=s role=status></p></main><script>
+m.onclick=function(){if(a.paused){a.play();m.textContent='إيقاف الأغنية'}else{a.pause();m.textContent='تشغيل الأغنية'}};
+f.onchange=function(){if(f.files[0])n.textContent=f.files[0].name};
+go.onclick=function(){var file=f.files[0];if(!file){s.textContent='اختر ملف أولاً';return}
+go.disabled=true;p.hidden=false;var x=new XMLHttpRequest();x.open('POST','/upload');
+x.upload.onprogress=function(e){p.value=e.loaded*100/e.total;s.textContent=Math.floor(p.value)+'%'};
+x.onload=function(){s.textContent=x.responseText;go.disabled=false};
+x.onerror=function(){s.textContent='انقطع الاتصال، حاول مرة ثانية';go.disabled=false};
+x.send(file)};
 </script>)HTML";
-    send(c, page.data(), page.size(), 0);
+    sendAll(c, page.data(), page.size());
     close(c);
 }
 
@@ -860,7 +945,17 @@ int main(int, char**) {
     SDL_UpdateWindowSurface(win);
     sceSystemServiceHideSplashScreen();
     notify("2 screen ok");
-    IMG_Init(IMG_INIT_PNG);
+    IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG);
+    for (int i = 0; i < BG_FRAMES; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/app0/assets/bg/%03d.jpg", i);
+        gFrames[i] = readAll(p);
+    }
+    gWebVideo = readAll("/app0/assets/bg.mp4");
+    gWebMusic = readAll("/app0/assets/music.m4a");
+    std::thread(bgDecoder).detach();
+    std::thread(music).detach();
+    SDL_Texture* bg = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 1920, 1080);
     SDL_Surface* img = SDL_LoadBMP("/app0/assets/images/logo.bmp");
     SDL_Texture* logo = img ? SDL_CreateTextureFromSurface(r, img) : nullptr;
     if (img) SDL_FreeSurface(img);
@@ -896,6 +991,17 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
+        {
+            std::lock_guard<std::mutex> lock(bgLock);
+            if (bgNext) {
+                SDL_UpdateTexture(bg, nullptr, bgNext->pixels, bgNext->pitch);
+                SDL_FreeSurface(bgNext);
+                bgNext = nullptr;
+            }
+        }
+        SDL_RenderCopy(r, bg, nullptr, nullptr);
+        panel(r, 100, 430, 860, 580);
+        panel(r, 1180, 210, 640, 760);
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
             SDL_RenderCopy(r, logo, nullptr, &d);
