@@ -22,6 +22,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <exception>
+#include <ctime>
+#include <memory>
+#include <deque>
 #include "ui.h"
 
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
@@ -38,6 +41,7 @@ static const int PORT = 12800;
 static std::vector<std::string> queue;
 static std::mutex queueLock;
 static std::atomic<size_t> gDone(0);   // عدد الروابط المنتهية
+static std::atomic<int> gRelayNow(0);   // رقم ملف الموبايل الجاري
 static std::string manifest;            // ملف وصف التنزيل الذي يقرأه نظام PS4
 static std::mutex manifestLock;
 
@@ -583,6 +587,8 @@ static void checker() {
         gTask = -1;
         setIcon(std::vector<unsigned char>());
         gState = 1;
+        size_t mark = url.find(":" + std::to_string(PORT) + "/f/");
+        gRelayNow = mark == std::string::npos ? 0 : atoi(url.c_str() + url.find("/f/", mark) + 3);
         std::string result = checkLink(url, size);
         notify(result.c_str());
         if (result.compare(0, 3, "OK ") == 0) {
@@ -596,13 +602,20 @@ static void checker() {
     }
 }
 
-// ===== رفع ملف PKG مباشرة من الموبايل =====
-#define UPLOAD_DIR "/data/xkps"
-static std::atomic<bool> uploading(false);
-
-static std::string uploadPath(int id) {
-    return std::string(UPLOAD_DIR) + "/" + std::to_string(id) + ".pkg";
-}
+// ===== تثبيت مباشر من الموبايل (بدون حفظ الملف على PS4) =====
+// PS4 يطلب جزء من الملف، والصفحة على الموبايل ترسله، فيمر مباشرة إلى التثبيت
+static const long long CHUNK = 2 * 1024 * 1024;
+struct Job {
+    long long off, len;
+    int seq;
+    time_t taken;
+    bool done;
+    std::vector<char> data;
+};
+static std::mutex relayLock;
+static std::deque<std::shared_ptr<Job>> jobs;
+static int relayId = 0, jobSeq = 0;
+static long long relaySize = 0;
 
 static bool sendAll(int c, const char* p, size_t n) {
     while (n) {
@@ -621,120 +634,162 @@ static void reply(int c, const char* status, const std::string& body) {
     sendAll(c, out.data(), out.size());
 }
 
-// نظام PS4 يطلب الملف المرفوع على أجزاء (Range)
+static long long number(const std::string& req, const char* key) {
+    size_t a = req.find(key);
+    return a == std::string::npos ? -1 : strtoll(req.c_str() + a + strlen(key), nullptr, 10);
+}
+
+static std::shared_ptr<Job> addJob(long long off, long long len) {
+    std::shared_ptr<Job> j(new Job{off, len, 0, 0, false, {}});
+    std::lock_guard<std::mutex> lock(relayLock);
+    j->seq = ++jobSeq;
+    jobs.push_back(j);
+    return j;
+}
+
+static void dropJob(const std::shared_ptr<Job>& j) {
+    std::lock_guard<std::mutex> lock(relayLock);
+    for (size_t i = 0; i < jobs.size(); i++)
+        if (jobs[i] == j) { jobs.erase(jobs.begin() + i); break; }
+}
+
+// طلبات نظام PS4 على الملف (Range)
 static void serveFile(int c, const std::string& req) {
     bool head = req.compare(0, 4, "HEAD") == 0;
     int id = atoi(req.c_str() + (head ? 8 : 7));       // بعد "/f/"
-    int fd = open(uploadPath(id).c_str(), O_RDONLY);
-    if (fd < 0) { reply(c, "404 Not Found", ""); return; }
-    long long total = lseek(fd, 0, SEEK_END), from = 0, to = total - 1;
+    long long total;
+    { std::lock_guard<std::mutex> lock(relayLock); total = id == relayId ? relaySize : 0; }
+    if (total <= 0) { reply(c, "404 Not Found", ""); return; }
+    long long from = 0, to = total - 1;
     size_t r = req.find("Range: bytes=");
     if (r == std::string::npos) r = req.find("range: bytes=");
     bool partial = r != std::string::npos;
     if (partial) {
-        const char* s = req.c_str() + r + 13;
         char* e = nullptr;
-        from = strtoll(s, &e, 10);
+        from = strtoll(req.c_str() + r + 13, &e, 10);
         if (*e == '-' && e[1] >= '0' && e[1] <= '9') to = strtoll(e + 1, nullptr, 10);
         if (to > total - 1) to = total - 1;
     }
-    if (from < 0 || from > to) { reply(c, "416 Range Not Satisfiable", ""); close(fd); return; }
-    long long left = to - from + 1;
+    if (from < 0 || from > to) { reply(c, "416 Range Not Satisfiable", ""); return; }
     std::string h = std::string("HTTP/1.1 ") + (partial ? "206 Partial Content" : "200 OK") +
         "\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: " +
-        std::to_string(left) + "\r\n";
+        std::to_string(to - from + 1) + "\r\n";
     if (partial)
         h += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
              std::to_string(total) + "\r\n";
     h += "Connection: close\r\n\r\n";
-    if (sendAll(c, h.data(), h.size()) && !head) {
-        lseek(fd, from, SEEK_SET);
-        std::vector<char> buf(1024 * 1024);
-        while (left > 0) {
-            long n = read(fd, buf.data(), left < (long long)buf.size() ? left : buf.size());
-            if (n <= 0 || !sendAll(c, buf.data(), n)) break;
-            left -= n;
+    if (!sendAll(c, h.data(), h.size()) || head) return;
+
+    // نطلب جزأين مقدماً حتى يبقى النقل مستمر
+    std::deque<std::shared_ptr<Job>> mine;
+    long long ask = from;
+    for (;;) {
+        while (mine.size() < 3 && ask <= to) {
+            long long len = to - ask + 1 < CHUNK ? to - ask + 1 : CHUNK;
+            mine.push_back(addJob(ask, len));
+            ask += len;
         }
+        if (mine.empty()) break;
+        std::shared_ptr<Job> j = mine.front();
+        bool ready = false;
+        time_t start = time(nullptr);
+        while (!ready && time(nullptr) - start < 120) {
+            {
+                std::lock_guard<std::mutex> lock(relayLock);
+                if (id != relayId) break;
+                ready = j->done;
+            }
+            if (!ready) usleep(2000);
+        }
+        if (!ready) break;
+        if (!sendAll(c, j->data.data(), j->data.size())) break;
+        mine.pop_front();
+        dropJob(j);
     }
-    close(fd);
+    for (size_t i = 0; i < mine.size(); i++) dropJob(mine[i]);
 }
 
-static void receiveUpload(int c, const std::string& req) {
-    size_t headEnd = req.find("\r\n\r\n");
-    size_t cl = req.find("Content-Length:");
-    if (cl == std::string::npos) cl = req.find("content-length:");
-    if (headEnd == std::string::npos || cl == std::string::npos) { reply(c, "400 Bad Request", "طلب غير صالح"); return; }
-    long long total = strtoll(req.c_str() + cl + 15, nullptr, 10);
-    if (total <= 0) { reply(c, "400 Bad Request", "الملف فارغ"); return; }
+// الموبايل يبدأ ملف جديد
+static void startRelay(int c, const std::string& req) {
+    long long size = number(req, "size=");
     size_t a = req.find("name="), b = req.find(' ', 5);
     std::string name = (a != std::string::npos && b != std::string::npos && a < b)
                            ? req.substr(a + 5, b - a - 5) : "game.pkg";
     for (char& ch : name) if (ch == '"' || ch == '\\' || ch == '/' || ch == '?' || (unsigned char)ch <= 32) ch = '_';
-    if (uploading.exchange(true)) { reply(c, "409 Conflict", "يوجد رفع آخر الآن"); return; }
-
-    std::string error;
-    static int lastId = 0;
-    if (!jailbreak()) error = "فشل GoldHEN";
-    else {
-        mkdir(UPLOAD_DIR, 0777);
-        // نحذف الملفات القديمة إذا ما في شي قيد التنزيل
-        bool idle;
-        { std::lock_guard<std::mutex> lock(queueLock); idle = gDone >= queue.size() && gState != 2; }
-        if (idle)
-            if (DIR* dir = opendir(UPLOAD_DIR)) {
-                while (dirent* e = readdir(dir))
-                    if (strstr(e->d_name, ".pkg")) unlink((std::string(UPLOAD_DIR) + "/" + e->d_name).c_str());
-                closedir(dir);
-            }
-    }
-    int id = ++lastId;
-    // رقم لا يستخدمه ملف سابق
-    while (access(uploadPath(id).c_str(), 0) == 0) id = ++lastId;
-    int fd = error.empty() ? open(uploadPath(id).c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
-    if (error.empty() && fd < 0) error = "تعذر إنشاء الملف";
-    if (error.empty()) {
-        timeval tv = {60, 0};
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        int window = 2 * 1024 * 1024;       // نافذة استلام كبيرة = سرعة أعلى
-        setsockopt(c, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
-        // نجمع 2MB ثم نكتبها دفعة واحدة على القرص
-        std::vector<char> buf(2 * 1024 * 1024);
-        long long got = 0;
-        long first = req.size() - headEnd - 4;
-        if (first > 0) {
-            if (write(fd, req.data() + headEnd + 4, first) != first) error = "لا توجد مساحة كافية";
-            got = first;
-        }
-        size_t filled = 0;
-        int shownPct = -1;
-        while (error.empty() && got < total) {
-            int n = recv(c, buf.data() + filled, buf.size() - filled, 0);
-            if (n <= 0) { error = "انقطع الرفع"; break; }
-            filled += n;
-            got += n;
-            if (filled == buf.size() || got >= total) {
-                if (write(fd, buf.data(), filled) != (long)filled) { error = "لا توجد مساحة كافية"; break; }
-                filled = 0;
-            }
-            int pct = (int)(got * 100 / total);
-            if (pct != shownPct && gState != 1 && gState != 2) setName("UPLOAD " + std::to_string(pct) + "%");
-            shownPct = pct;
-        }
-    }
-    if (fd >= 0) close(fd);
-    if (error.empty()) {
+    if (size <= 0) { reply(c, "400 Bad Request", "الملف فارغ"); return; }
+    int id;
+    {
         std::lock_guard<std::mutex> lock(queueLock);
-        if (queue.size() < 100) {
-            queue.push_back("http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
-                            std::to_string(id) + "/" + name);
-        } else error = "القائمة ممتلئة";
+        if (gState == 1 || gState == 2 || gDone < queue.size()) {
+            reply(c, "409 Conflict", "يوجد تحميل آخر الآن");
+            return;
+        }
+        std::lock_guard<std::mutex> lock2(relayLock);
+        id = ++relayId;
+        relaySize = size;
+        jobs.clear();
+        queue.push_back("http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
+                        std::to_string(id) + "/" + name);
     }
-    if (!error.empty()) {
-        if (fd >= 0) unlink(uploadPath(id).c_str());
-        notify("upload failed");
-        reply(c, "500 Error", error);
-    } else reply(c, "200 OK", "تم رفع الملف، بدأ التثبيت");
-    uploading = false;
+    reply(c, "200 OK", std::to_string(id));
+}
+
+// الموبايل يسأل: أي جزء تريد؟
+static void wantPart(int c, const std::string& req) {
+    int id = (int)number(req, "id=");
+    std::string answer = "wait";
+    {
+        for (int tries = 0; tries < 500; tries++) {
+            if (tries) usleep(10000);
+            std::lock_guard<std::mutex> lock(relayLock);
+            if (id != relayId) { answer = "fail"; break; }
+            if (gRelayNow == id) {
+                if (gState == 3) { answer = "done"; break; }
+                if (gState == 4 || gState == 0) { answer = "fail"; break; }
+            }
+            std::shared_ptr<Job> pick;
+            time_t now = time(nullptr);
+            for (size_t i = 0; i < jobs.size() && !pick; i++)
+                if (!jobs[i]->done && now - jobs[i]->taken > 30) pick = jobs[i];
+            if (pick) {
+                pick->taken = now;
+                answer = std::to_string(pick->seq) + " " + std::to_string(pick->off) + " " +
+                         std::to_string(pick->len);
+                break;
+            }
+        }
+    }
+    reply(c, "200 OK", answer);
+}
+
+// الموبايل يرسل الجزء المطلوب
+static void takePart(int c, const std::string& req) {
+    int id = (int)number(req, "id="), seq = (int)number(req, "seq=");
+    size_t headEnd = req.find("\r\n\r\n");
+    long long len = number(req, "Content-Length:");
+    if (len < 0) len = number(req, "content-length:");
+    if (headEnd == std::string::npos || len <= 0 || len > CHUNK) { reply(c, "400 Bad Request", ""); return; }
+    int window = 2 * 1024 * 1024;
+    setsockopt(c, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+    timeval tv = {30, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::vector<char> data(req.begin() + headEnd + 4, req.end());
+    long long got = data.size();
+    data.resize(len);
+    while (got < len) {
+        int n = recv(c, data.data() + got, len - got, 0);
+        if (n <= 0) return;
+        got += n;
+    }
+    {
+        std::lock_guard<std::mutex> lock(relayLock);
+        for (size_t i = 0; i < jobs.size(); i++)
+            if (id == relayId && jobs[i]->seq == seq && jobs[i]->len == len && !jobs[i]->done) {
+                jobs[i]->data.swap(data);
+                jobs[i]->done = true;
+            }
+    }
+    reply(c, "200 OK", "ok");
 }
 
 static void handle(int c) {
@@ -749,7 +804,9 @@ static void handle(int c) {
     }
     if (req.compare(0, 7, "GET /f/") == 0 ||
         req.compare(0, 8, "HEAD /f/") == 0) { serveFile(c, req); close(c); return; }
-    if (req.compare(0, 13, "POST /upload?") == 0) { receiveUpload(c, req); close(c); return; }
+    if (req.compare(0, 12, "POST /start?") == 0) { startRelay(c, req); close(c); return; }
+    if (req.compare(0, 10, "GET /want?") == 0) { wantPart(c, req); close(c); return; }
+    if (req.compare(0, 12, "POST /chunk?") == 0) { takePart(c, req); close(c); return; }
     bool head = req.compare(0, 12, "HEAD /m.json") == 0;
     if (head || req.compare(0, 11, "GET /m.json") == 0) {
         std::string out;
@@ -787,15 +844,19 @@ static void handle(int c) {
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
         "إرسال</button></form>" + msg +
         "<hr style='margin:28px 0'><h2>رفع ملف مباشر</h2><input id=f type=file accept='.pkg' style='width:100%;padding:14px 0'>"
-        "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button>"
-        "<progress id=p max=100 value=0 style='width:100%;margin-top:12px'></progress><p id=s></p>"
-        "<script>b.onclick=function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
-        "var r=new XMLHttpRequest(),t=Date.now();r.open('POST','/upload?name='+encodeURIComponent(x.name));"
-        "r.upload.onprogress=function(e){p.value=e.loaded*100/e.total;"
-        "s.textContent=Math.floor(p.value)+'% - '+(e.loaded/1048576/((Date.now()-t)/1000+0.1)).toFixed(1)+' MB/s'};"
-        "r.onload=function(){s.textContent=r.responseText;b.disabled=false};"
-        "r.onerror=function(){s.textContent='انقطع الرفع';b.disabled=false};"
-        "b.disabled=true;r.send(x)}</script>";
+        "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p>"
+        "<script>b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
+        "b.disabled=true;var end='';"
+        "try{var r=await fetch('/start?size='+x.size+'&name='+encodeURIComponent(x.name),{method:'POST'});"
+        "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
+        "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';"
+        "async function w(){var errors=0;while(!end){try{var t=await(await fetch('/want?id='+id)).text();errors=0;"
+        "if(t=='done'||t=='fail'){end=t;break}if(t=='wait')continue;var p=t.split(' ').map(Number);"
+        "await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:x.slice(p[1],p[1]+p[2])})}"
+        "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
+        "await Promise.all([w(),w(),w()]);"
+        "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
+        "}catch(e){s.textContent='تعذر الاتصال'}b.disabled=false}</script>";
     send(c, page.data(), page.size(), 0);
     close(c);
 }
@@ -5697,7 +5758,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v15");
+    notify("1 start v16");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
