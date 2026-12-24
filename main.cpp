@@ -58,6 +58,10 @@ static void setName(const std::string& n) {
     gName = n;
 }
 static int (*gProgress)(int, BgftProgress*) = nullptr;
+static int (*gPause)(int) = nullptr;
+static int (*gResume)(int) = nullptr;
+static int (*gStop)(int) = nullptr;
+static int (*gRemove)(int) = nullptr;
 
 // إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
 static void notify(const char* text) {
@@ -309,8 +313,8 @@ static std::string request(const std::string& url, int method, long long* size,
 static std::string checkLink(const std::string& url, long long& size) {
     if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) return "bad link";
     for (unsigned char ch : url) if (ch <= 32) return "bad link (spaces)";
-    std::string r = request(url, 2, &size, nullptr, 0);
-    if (r != "OK") return r;
+    // بعض المواقع ترفض HEAD: نكمل ونفحص ترويسة PKG مباشرة
+    if (request(url, 2, &size, nullptr, 0) != "OK") size = 0;
     std::string file = url.substr(0, url.find('?'));
     file = decode(file.substr(file.rfind('/') + 1));
     return "OK " + file.substr(0, 200) + " - " + std::to_string(size / 1048576) + " MB";
@@ -482,8 +486,43 @@ static std::string install(const std::string& url, long long size) {
     if (ret) return hexError("start", ret);
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
+    auto pick = [bgft](const char* a, const char* b, int (*&fn)(int)) {
+        if (!symbol(bgft, a, fn)) symbol(bgft, b, fn);
+    };
+    pick("sceBgftServiceDownloadPauseTask", "sceBgftServiceIntDownloadPauseTask", gPause);
+    pick("sceBgftServiceDownloadResumeTask", "sceBgftServiceIntDownloadResumeTask", gResume);
+    pick("sceBgftServiceDownloadStopTask", "sceBgftServiceIntDownloadStopTask", gStop);
+    pick("sceBgftServiceDownloadUnregisterTask", "sceBgftServiceIntDownloadUnregisterTask", gRemove);
     gTask = task;
     return "install started - check Notifications";
+}
+
+// أزرار يد التحكم
+static int (*padRead)(int, void*) = nullptr;
+static int padHandle = -1;
+
+static void padOpen() {
+    int pad = loadModule("libScePad.sprx"), users = loadModule("libSceUserService.sprx");
+    int (*init)();
+    int (*open)(int, int, int, void*);
+    int (*userInit)(void*);
+    int (*getUser)(int*);
+    if (!symbol(pad, "scePadInit", init) || !symbol(pad, "scePadOpen", open) ||
+        !symbol(pad, "scePadReadState", padRead) ||
+        !symbol(users, "sceUserServiceInitialize", userInit) ||
+        !symbol(users, "sceUserServiceGetInitialUser", getUser)) return;
+    userInit(nullptr);
+    int user = 0;
+    init();
+    if (getUser(&user) == 0) padHandle = open(user, 0, 0, nullptr);
+}
+
+static unsigned int padButtons() {
+    alignas(8) static unsigned char data[512];
+    if (padHandle < 0 || !padRead || padRead(padHandle, data) != 0) return 0;
+    unsigned int b;
+    memcpy(&b, data, 4);
+    return b;
 }
 
 static void checker() {
@@ -542,9 +581,13 @@ static void serve(int server) {
     if (req.compare(0, 7, "GET /?u") == 0) {
         size_t a = req.find('='), b = req.find(' ', 4);
         if (a != std::string::npos && b != std::string::npos && b > a) {
-            std::string url = decode(req.substr(a + 1, b - a - 1));
+            std::string raw = decode(req.substr(a + 1, b - a - 1)), url;
+            while (!raw.empty() && raw.front() == ' ') raw.erase(0, 1);
+            while (!raw.empty() && raw.back() == ' ') raw.pop_back();
+            for (char ch : raw) if (ch == ' ') url += "%20"; else url += ch;
+            if (!url.empty() && url.find("://") == std::string::npos) url = "http://" + url;
             std::lock_guard<std::mutex> lock(queueLock);
-            if (url.compare(0, 4, "http") == 0 && queue.size() < 8) {
+            if (url.compare(0, 4, "http") == 0 && queue.size() < 100) {
                 queue.push_back(url);
                 msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
             } else msg = "<p>رابط غير صالح أو القائمة ممتلئة</p>";
@@ -554,7 +597,7 @@ static void serve(int server) {
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
         "<!doctype html><html dir=rtl><meta name=viewport content='width=device-width'>"
         "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
-        "<h1>XKPS</h1><form><input name=u type=url required placeholder='ضع هنا رابط PKG' "
+        "<h1>XKPS</h1><form><input name=u type=text required placeholder='ضع هنا رابط PKG' "
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
         "إرسال</button></form>" + msg;
     send(c, page.data(), page.size(), 0);
@@ -599,7 +642,10 @@ int main(int, char**) {
     const int s = 600 / (qr.getSize() + 8), size = qr.getSize() * s;
     const int qx = 1500 - size / 2, qy = 540 - size / 2;
 
-    Uint32 frame = 0, lastPoll = 0;
+    padOpen();
+    Uint32 frame = 0, lastPoll = 0, lastMove = 0;
+    unsigned int oldButtons = 0;
+    bool paused = false;
     int shownTask = -1;
     unsigned long done = 0, total = 0;
     double speed = 0, shown = 0;
@@ -622,7 +668,25 @@ int main(int, char**) {
             SDL_RenderCopy(r, logo, nullptr, &d);
         }
         int task = gTask, state = gState;
-        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; lastPoll = now; }
+        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; paused = false; lastPoll = lastMove = now; }
+        unsigned int buttons = padButtons(), pressed = buttons & ~oldButtons;
+        oldButtons = buttons;
+        if (state == 2 && task >= 0) {
+            if (pressed & 0x8000) {            // مربع: إيقاف مؤقت / متابعة
+                int (*fn)(int) = paused ? gResume : gPause;
+                if (fn && fn(task) == 0) { paused = !paused; speed = 0; lastMove = now; }
+                else notify("pause not available");
+            } else if (pressed & 0x2000) {     // دائرة: إلغاء
+                int stopped = gStop ? gStop(task) : -1;
+                int removed = gRemove ? gRemove(task) : -1;
+                if (stopped == 0 || removed == 0) {
+                    gTask = -1; gState = 0; setName("");
+                    setIcon(std::vector<unsigned char>());
+                    task = -1; state = 0;
+                    notify("cancelled");
+                } else notify("cancel failed - use Notifications");
+            }
+        }
         if (gIconVer != iconVer) {
             std::lock_guard<std::mutex> lock(nameLock);
             iconVer = gIconVer;
@@ -636,10 +700,12 @@ int main(int, char**) {
             BgftProgress p;
             memset(&p, 0, sizeof(p));
             if (gProgress(task, &p) == 0) {
-                if (p.transferred >= done)
-                    speed = (p.transferred - done) / 1048576.0 * 1000 / (now - lastPoll);
-                done = p.transferred;
-                total = p.length;
+                unsigned long cur = p.lengthTotal ? p.transferredTotal : p.transferred;
+                if (cur > done) lastMove = now;
+                if (cur >= done)
+                    speed = (cur - done) / 1048576.0 * 1000 / (now - lastPoll);
+                done = cur;
+                total = p.lengthTotal ? p.lengthTotal : p.length;
                 if (p.errorResult) {
                     char m[32];
                     snprintf(m, sizeof(m), "ERROR 0x%08X", (unsigned)p.errorResult);
@@ -671,7 +737,12 @@ int main(int, char**) {
             box(r, 146, 906, fill, 14, 0, 220, 90);
             if (state == 1 || state == 2)   // لمعة متحركة
                 box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
-            text(r, 530, 560, 5, labels[state]);
+            text(r, 530, 560, 5, state == 2 && paused ? "PAUSED" : labels[state]);
+            if (state == 2) {
+                text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL");
+                if (!paused && now - lastMove > 15000)
+                    text(r, 530, 890, 3, "NO DATA " + std::to_string((now - lastMove) / 1000) + " S");
+            }
             text(r, 530, 630, 16, std::to_string((int)shown) + "%");
             if (state == 0 || state == 2) {
                 char line[64];
