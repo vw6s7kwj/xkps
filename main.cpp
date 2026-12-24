@@ -2,7 +2,6 @@
 #include <SDL2/SDL_image.h>
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
-#include <orbis/bgft.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -18,6 +17,31 @@
 #include <string>
 #include <vector>
 #include "qrcodegen.hpp"
+
+// تعريفات BGFT (غير موجودة في التولتشين، والدوال تُحمّل وقت التشغيل)
+struct OrbisBgftInitParams {
+    void* heap;
+    size_t heapSize;
+};
+
+struct OrbisBgftDownloadParam {
+    int userId;
+    int entitlementType;
+    const char* id;
+    const char* contentUrl;
+    const char* contentExUrl;
+    const char* contentName;
+    const char* iconPath;
+    const char* skuId;
+    int option;
+    const char* playgoScenarioId;
+    const char* releaseDate;
+    const char* packageType;
+    const char* packageSubType;
+    unsigned long packageSize;
+};
+
+static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
 static const int PORT = 12800;
 static std::vector<std::string> queue;
