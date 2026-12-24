@@ -265,6 +265,10 @@ static bool httpInit() {
     int lib = init(mem, ctx, 512 * 1024);
     if (mem < 0 || ctx < 0 || lib < 0) return false;
     hTemplate = tmpl(lib, "XKPS", 2, 1);
+    // ردود بعض المواقع (مثل GitHub) أكبر من الحد الافتراضي 0x80431073
+    int (*headerMax)(int, size_t);
+    if (hTemplate >= 0 && symbol(http, "sceHttpSetResponseHeaderMaxSize", headerMax))
+        headerMax(hTemplate, 64 * 1024);
     return hTemplate >= 0;
 }
 
@@ -607,7 +611,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start");
+    notify("1 start v3");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
