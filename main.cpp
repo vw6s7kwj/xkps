@@ -412,6 +412,10 @@ static bool jailbreak() {
     return done;
 }
 
+// رقم المستخدم، ناخذه عند التشغيل قبل الـ jailbreak (في padOpen)
+static std::atomic<int> gUserId{-1};
+static std::atomic<int> gUserError{0};
+
 // يسجّل مهمة تنزيل وتثبيت لدى نظام PS4 (نفس طريقة Remote Package Installer)
 static std::string install(const std::string& url, long long size) {
     static unsigned char h[4096];
@@ -451,21 +455,15 @@ static std::string install(const std::string& url, long long size) {
     if (util <= 0) return hexError("load AppInstUtil", util);
     int bgft = loadInternal(0x8000002A, "libSceBgft");
     if (bgft <= 0) return hexError("load Bgft", bgft);
-    int users = loadModule("libSceUserService.sprx");
-    if (users <= 0) return hexError("load UserService", users);
 
     int (*appInit)() = nullptr;
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
     int (*reg)(OrbisBgftDownloadParam*, int*) = nullptr;
     int (*start)(int) = nullptr;
-    int (*userInit)(void*) = nullptr;
-    int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
         !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
         !symbol(bgft, "sceBgftServiceDownloadRegisterTask", reg) ||
-        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) ||
-        !symbol(users, "sceUserServiceInitialize", userInit) ||
-        !symbol(users, "sceUserServiceGetForegroundUser", getUser))
+        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start))
         return "install: missing system function";
 
     static bool ready = false;
@@ -478,13 +476,12 @@ static std::string install(const std::string& url, long long size) {
         init.heap = static_cast<decltype(init.heap)>(calloc(1, 1024 * 1024));
         ret = bgftInit(&init);
         if (ret) return hexError("Bgft init", ret);
-        userInit(nullptr);   // قد يكون مهيأ من قبل
         ready = true;
     }
 
-    int user = 0;
-    int ret = getUser(&user);
-    if (ret) return hexError("get user", ret);
+    int user = gUserId;
+    if (user < 0) return hexError("get user", gUserError);
+    int ret = 0;
 
     static std::string link;
     link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
@@ -537,10 +534,14 @@ static void padOpen() {
         !symbol(pad, "scePadReadState", padRead) ||
         !symbol(users, "sceUserServiceInitialize", userInit) ||
         !symbol(users, "sceUserServiceGetInitialUser", getUser)) return;
-    userInit(nullptr);
+    int started = userInit(nullptr);
     int user = 0;
     init();
-    if (getUser(&user) == 0) padHandle = open(user, 0, 0, nullptr);
+    int got = getUser(&user);
+    if (got == 0) {
+        gUserId = user;
+        padHandle = open(user, 0, 0, nullptr);
+    } else gUserError = started ? started : got;
 }
 
 static unsigned int padButtons() {
