@@ -630,6 +630,8 @@ static void serve(int server) {
     close(c);
 }
 
+namespace xkmedia {   // اسم خاص حتى لا يتعارض مع ui.h
+
 // ===== فيديو الخلفية والأغنية (مدمجة داخل الملف) =====
 static const char* const kVideo[] = {
 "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",
@@ -2497,6 +2499,8 @@ static void musicStart() {
     }).detach();
 }
 
+}  // namespace xkmedia
+
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -2536,8 +2540,8 @@ int main(int, char**) {
     const int qx = 1500 - size / 2, qy = 540 - size / 2;
 
     padOpen();
-    videoOpen(r);
-    musicStart();
+    xkmedia::videoOpen(r);
+    xkmedia::musicStart();
     Uint32 frame = 0, lastPoll = 0, lastMove = 0;
     unsigned int oldButtons = 0;
     bool paused = false;
@@ -2554,7 +2558,7 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        if (videoDraw(r, now)) {
+        if (xkmedia::videoDraw(r, now)) {
             // الفيديو هو الخلفية
         } else if (covers.empty()) {
             for (int i = 0; i < 120; i++) {
