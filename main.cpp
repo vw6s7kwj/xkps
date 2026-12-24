@@ -29,6 +29,9 @@ struct OrbisBgftDownloadParam {
     unsigned long packageSize;
 };
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
+static const int ORBIS_BGFT_TASK_OPT_FORCE_UPDATE = 0x8;
+// للتثبيت من ملف موجود على البلي
+struct OrbisBgftDownloadParamEx { OrbisBgftDownloadParam params; unsigned int slot; };
 
 static const int PORT = 12800;
 static std::vector<std::string> queue;
@@ -455,7 +458,7 @@ static std::string install(const std::string& url, long long size) {
     int (*reg)(OrbisBgftDownloadParam*, int*) = nullptr;
     int (*start)(int) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
-        !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
+        (!symbol(bgft, "sceBgftServiceIntInit", bgftInit) && !symbol(bgft, "sceBgftServiceInit", bgftInit)) ||
         !symbol(bgft, "sceBgftServiceDownloadRegisterTask", reg) ||
         !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start))
         return "install: missing system function";
@@ -496,9 +499,29 @@ static std::string install(const std::string& url, long long size) {
     params.packageSize = size;
 
     int task = -1;
+    if (url[0] == '/') {
+        // ملف مرفوع: يثبت من ذاكرة البلي مباشرة بدون أي تنزيل
+        int (*regLocal)(OrbisBgftDownloadParamEx*, int*) = nullptr;
+        if (!symbol(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", regLocal))
+            return "install: no storage install function";
+        static std::string path;
+        path = "/user" + url;                 // /data/... -> /user/data/...
+        OrbisBgftDownloadParamEx ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.params.entitlementType = 5;
+        ex.params.userId = user;
+        ex.params.id = contentId;
+        ex.params.contentUrl = path.c_str();
+        ex.params.contentName = shownName.c_str();
+        ex.params.iconPath = "";
+        ex.params.playgoScenarioId = "0";
+        ex.params.option = ORBIS_BGFT_TASK_OPT_FORCE_UPDATE;
+        ex.slot = 0;
+        ret = regLocal(&ex, &task);
+    } else
     ret = reg(&params, &task);
     // ملفات fPKG ممكن يرفضها التسجيل العادي (0x80990004) فنجرب تسجيل الـ debug
-    if ((unsigned)ret == 0x80990004u) {
+    if (url[0] != '/' && (unsigned)ret == 0x80990004u) {
         int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
         if (symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug) ||
             symbol(bgft, "sceBgftServiceDebugDownloadRegisterPkg", regDebug)) {
@@ -823,7 +846,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v9");
+    notify("1 start v10");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
