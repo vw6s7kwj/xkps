@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 #include "qrcodegen.hpp"
+#include <dirent.h>
+#include "ui.h"
 
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
 struct OrbisBgftDownloadParam {
@@ -86,71 +88,33 @@ static void box(SDL_Renderer* r, int x, int y, int w, int h, int R, int G, int B
     SDL_RenderFillRect(r, &rc);
 }
 
-// خط 5x7 مع تنعيم الحواف المائلة
 static void text(SDL_Renderer* r, int x, int y, int px, const std::string& t) {
-    static const struct { char ch; unsigned char col[5]; } glyphs[] = {
-        {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
-        {'%', {0x23, 0x13, 0x08, 0x64, 0x62}},
-        {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
-        {'.', {0x00, 0x60, 0x60, 0x00, 0x00}},
-        {'/', {0x20, 0x10, 0x08, 0x04, 0x02}},
-        {':', {0x00, 0x36, 0x36, 0x00, 0x00}},
-        {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}},
-        {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}},
-        {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
-        {'3', {0x21, 0x41, 0x45, 0x4B, 0x31}},
-        {'4', {0x18, 0x14, 0x12, 0x7F, 0x10}},
-        {'5', {0x27, 0x45, 0x45, 0x45, 0x39}},
-        {'6', {0x3C, 0x4A, 0x49, 0x49, 0x30}},
-        {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
-        {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
-        {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
-        {'@', {0x32, 0x49, 0x79, 0x41, 0x3E}},
-        {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
-        {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
-        {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
-        {'D', {0x7F, 0x41, 0x41, 0x22, 0x1C}},
-        {'E', {0x7F, 0x49, 0x49, 0x49, 0x41}},
-        {'F', {0x7F, 0x09, 0x09, 0x09, 0x01}},
-        {'G', {0x3E, 0x41, 0x49, 0x49, 0x7A}},
-        {'H', {0x7F, 0x08, 0x08, 0x08, 0x7F}},
-        {'I', {0x00, 0x41, 0x7F, 0x41, 0x00}},
-        {'J', {0x20, 0x40, 0x41, 0x3F, 0x01}},
-        {'K', {0x7F, 0x08, 0x14, 0x22, 0x41}},
-        {'L', {0x7F, 0x40, 0x40, 0x40, 0x40}},
-        {'M', {0x7F, 0x02, 0x0C, 0x02, 0x7F}},
-        {'N', {0x7F, 0x04, 0x08, 0x10, 0x7F}},
-        {'O', {0x3E, 0x41, 0x41, 0x41, 0x3E}},
-        {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
-        {'Q', {0x3E, 0x41, 0x51, 0x21, 0x5E}},
-        {'R', {0x7F, 0x09, 0x19, 0x29, 0x46}},
-        {'S', {0x46, 0x49, 0x49, 0x49, 0x31}},
-        {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
-        {'U', {0x3F, 0x40, 0x40, 0x40, 0x3F}},
-        {'V', {0x1F, 0x20, 0x40, 0x20, 0x1F}},
-        {'W', {0x3F, 0x40, 0x38, 0x40, 0x3F}},
-        {'X', {0x63, 0x14, 0x08, 0x14, 0x63}},
-        {'Y', {0x07, 0x08, 0x70, 0x08, 0x07}},
-        {'Z', {0x61, 0x51, 0x49, 0x45, 0x43}}};
-    for (char ch : t) {
-        if (ch >= 'a' && ch <= 'z') ch -= 32;
-        for (const auto& g : glyphs) {
-            if (g.ch != ch) continue;
-            auto on = [&g](int cx, int cy) {
-                return cx >= 0 && cx < 5 && cy >= 0 && cy < 7 && (g.col[cx] >> cy & 1);
-            };
-            for (int cx = 0; cx < 5; cx++)
-                for (int cy = 0; cy < 7; cy++) {
-                    if (!on(cx, cy)) continue;
-                    box(r, x + cx * px, y + cy * px, px, px, 255, 255, 255);
-                    for (int d = -1; d <= 1; d += 2)
-                        if (on(cx + d, cy + 1) && !on(cx + d, cy) && !on(cx, cy + 1))
-                            box(r, x + cx * px + d * px / 2, y + cy * px + px / 2,
-                                px, px, 255, 255, 255);
-                }
+    Font& f = px >= 10 ? fontL : px >= 5 ? fontM : fontS;
+    drawText(r, f, x, y - (px >= 10 ? 53 : px >= 5 ? 17 : 11), t, 255, 255, 255);
+}
+
+// أغلفة الألعاب المثبتة على الجهاز تتحرك بالخلفية
+static std::vector<SDL_Texture*> loadCovers(SDL_Renderer* r) {
+    std::vector<SDL_Texture*> out;
+    DIR* dir = opendir("/user/appmeta");
+    if (!dir) return out;
+    while (dirent* e = readdir(dir)) {
+        if (out.size() >= 14) break;
+        if (strncmp(e->d_name, "CUSA", 4) != 0) continue;
+        std::string path = std::string("/user/appmeta/") + e->d_name + "/icon0.png";
+        FILE* in = fopen(path.c_str(), "rb");
+        if (!in) continue;
+        std::vector<unsigned char> d(2 * 1024 * 1024);
+        d.resize(fread(d.data(), 1, d.size(), in));
+        fclose(in);
+        if (SDL_Texture* t = pngTexture(r, d, 230)) {
+            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureAlphaMod(t, 80);
+            out.push_back(t);
         }
-        x += 6 * px;
     }
+    closedir(dir);
+    return out;
 }
 
 // مثلث ممتلئ
@@ -341,6 +305,31 @@ static int loadModule(const char* file) {
     return h;
 }
 
+// مكتبات النظام الداخلية تتحمل عن طريق sceSysmodule ثم نبحث عن رقمها
+static int loadInternal(uint32_t id, const char* name) {
+    int (*load)(uint32_t) = nullptr;
+    int (*list)(int*, size_t, size_t*) = nullptr;
+    int (*info)(int, void*) = nullptr;
+    int sys = loadModule("libSceSysmodule.sprx");
+    if (!symbol(sys, "sceSysmoduleLoadModuleInternal", load) ||
+        !symbol(0x2001, "sceKernelGetModuleList", list) ||
+        !symbol(0x2001, "sceKernelGetModuleInfo", info))
+        return loadModule((std::string(name) + ".sprx").c_str());
+    int ret = load(id);
+    if (ret) return ret < 0 ? ret : -ret;
+    static int handles[256];
+    size_t count = 0;
+    if (list(handles, 256, &count) == 0)
+        for (size_t i = 0; i < count && i < 256; i++) {
+            alignas(8) unsigned char m[0x160] = {};
+            size_t len = sizeof(m);
+            memcpy(m, &len, sizeof(len));
+            if (info(handles[i], m) == 0 && strstr((const char*)m + 8, name))
+                return handles[i];
+        }
+    return loadModule((std::string(name) + ".sprx").c_str());
+}
+
 static unsigned int be32(const unsigned char* p) {
     return ((unsigned)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
@@ -427,9 +416,9 @@ static std::string install(const std::string& url, long long size) {
                    ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
 
-    int util = loadModule("libSceAppInstUtil.sprx");
+    int util = loadInternal(0x80000014, "libSceAppInstUtil");
     if (util <= 0) return hexError("load AppInstUtil", util);
-    int bgft = loadModule("libSceBgft.sprx");
+    int bgft = loadInternal(0x8000002A, "libSceBgft");
     if (bgft <= 0) return hexError("load Bgft", bgft);
     int users = loadModule("libSceUserService.sprx");
     if (users <= 0) return hexError("load UserService", users);
@@ -611,7 +600,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v3");
+    notify("1 start v5");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -655,17 +644,27 @@ int main(int, char**) {
     double speed = 0, shown = 0;
     SDL_Texture* icon = nullptr;
     int iconVer = 0;
+    std::vector<SDL_Texture*> covers = loadCovers(r);
+    if (covers.empty()) notify("no game covers found");
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        for (int i = 0; i < 120; i++) {
-            int w = 5 + i % 9;
-            int x = (i * 397 + frame * (1 + i % 3)) % 1920;
-            int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
-            box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
+        if (covers.empty()) {
+            for (int i = 0; i < 120; i++) {
+                int w = 5 + i % 9;
+                int x = (i * 397 + frame * (1 + i % 3)) % 1920;
+                int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
+                box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
+            }
+        } else {
+            for (int i = 0; i < 24; i++) {
+                int col = i % 8, move = (int)(frame * (1 + col % 2) + col * 137 + (i / 8) * 430) % 1290;
+                SDL_Rect d = {col * 244 - 10, col % 2 ? move - 240 : 1050 - move, 230, 230};
+                SDL_RenderCopy(r, covers[i % covers.size()], nullptr, &d);
+            }
         }
         if (logo) {
             SDL_Rect d = {360, 40, 420, 420};
@@ -695,10 +694,7 @@ int main(int, char**) {
             std::lock_guard<std::mutex> lock(nameLock);
             iconVer = gIconVer;
             if (icon) { SDL_DestroyTexture(icon); icon = nullptr; }
-            if (!gIcon.empty()) {
-                SDL_Surface* sf = IMG_Load_RW(SDL_RWFromConstMem(gIcon.data(), gIcon.size()), 1);
-                if (sf) { icon = SDL_CreateTextureFromSurface(r, sf); SDL_FreeSurface(sf); }
-            }
+            if (!gIcon.empty()) icon = pngTexture(r, gIcon, 340);
         }
         if (state == 2 && task >= 0 && gProgress && now - lastPoll >= 1000) {
             BgftProgress p;
@@ -730,7 +726,7 @@ int main(int, char**) {
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
             if (pct - shown < 0.5) shown = pct;
-            text(r, 140, 480, 5, name.substr(0, 34));
+            text(r, 140, 480, 5, name.substr(0, 32));
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
             box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
