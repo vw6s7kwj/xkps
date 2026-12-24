@@ -387,6 +387,14 @@ static bool jailbreak() {
         : "+a"(ret), "=q"(failed), "+r"(cmd), "+r"(data)
         :: "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
     done = !failed && ret == 0;
+    // بعد فك الـ sandbox لا تجد مكتبة SSL شهادات النظام (خطأ 0x8095F00C)
+    // لذلك نوقف فحص شهادة الموقع. تنبيه: استخدم روابط تثق بها فقط
+    if (done && hTemplate >= 0) {
+        int (*disable)(int, uint32_t) = nullptr;
+        int http = loadModule("libSceHttp.sprx");
+        if (!symbol(http, "sceHttpsDisableOption", disable) || disable(hTemplate, 0x01) < 0)
+            notify("SSL option failed");
+    }
     return done;
 }
 
@@ -728,7 +736,7 @@ static void serve(int server) {
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    notify("1 start v7");
+    notify("1 start v8");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
