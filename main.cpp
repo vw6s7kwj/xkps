@@ -243,6 +243,8 @@ static bool httpInit() {
 static std::string request(const std::string& url, int method, long long* size,
                            unsigned char* out, size_t want,
                            unsigned long long from = 0) {
+    static std::mutex httpLock;
+    std::lock_guard<std::mutex> guard(httpLock);
     if (!httpInit()) return "http init failed";
     int c = hConn(hTemplate, url.c_str(), 0);
     if (c < 0) return "connect failed";
@@ -557,15 +559,20 @@ static void serve(int server) {
         size_t a = req.find('='), b = req.find(' ', 4);
         if (a != std::string::npos && b != std::string::npos && b > a) {
             std::string url = decode(req.substr(a + 1, b - a - 1));
-            std::lock_guard<std::mutex> lock(queueLock);
-            if (url.compare(0, 4, "http") == 0) {
+            unsigned char head[4096];
+            std::string why = "bad link";
+            if (url.compare(0, 4, "http") == 0)
+                why = request(url, 0, nullptr, head, sizeof(head));
+            if (why == "OK" && memcmp(head, "\x7f" "CNT", 4) != 0) why = "not a PKG file";
+            if (why == "OK") {
+                std::lock_guard<std::mutex> lock(queueLock);
                 queue.clear();
                 queue.push_back(url);
                 send(c, back.data(), back.size(), 0);
                 close(c);
                 return;
             }
-            msg = "<p>رابط غير صالح</p>";
+            msg = "<p style='color:#f55'>مرفوض: الرابط مو ملف PKG مباشر (" + why + ")</p>";
         }
     }
     std::string page =
