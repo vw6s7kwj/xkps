@@ -686,7 +686,8 @@ int main(int, char**) {
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
             box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
-            if (icon) SDL_RenderCopy(r, icon, nullptr, &ir);
+            SDL_Texture* pic = icon ? icon : logo;
+            if (pic) SDL_RenderCopy(r, pic, nullptr, &ir);
             box(r, 140, 900, 340, 26, 255, 255, 255);
             box(r, 143, 903, 334, 20, 20, 30, 60);
             int fill = (int)(328 * shown / 100);
