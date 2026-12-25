@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstdio>
@@ -173,9 +174,14 @@ static int startServer() {
     int s = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     if (s < 0) return -1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    // مخازن كبيرة قبل listen حتى ترثها كل الاتصالات (أساس السرعة)
+    int window = 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
     sockaddr_in a = {};
     a.sin_family = AF_INET; a.sin_port = htons(PORT);
-    if (bind(s, (sockaddr*)&a, sizeof(a)) || listen(s, 4)) { close(s); return -1; }
+    if (bind(s, (sockaddr*)&a, sizeof(a)) || listen(s, 64)) { close(s); return -1; }
     return s;
 }
 
@@ -778,7 +784,7 @@ static void serveFile(int c, const std::string& req) {
     std::deque<std::shared_ptr<Job>> mine;
     long long ask = from;
     for (;;) {
-        while (mine.size() < 3 && ask <= to) {
+        while (mine.size() < 6 && ask <= to) {
             long long len = to - ask + 1 < CHUNK ? to - ask + 1 : CHUNK;
             mine.push_back(addJob(ask, len));
             ask += len;
@@ -787,7 +793,7 @@ static void serveFile(int c, const std::string& req) {
         std::shared_ptr<Job> j = mine.front();
         bool ready = false;
         time_t start = time(nullptr);
-        while (!ready && time(nullptr) - start < 120) {
+        while (!ready && time(nullptr) - start < 900) {
             {
                 std::lock_guard<std::mutex> lock(relayLock);
                 if (id != relayId) break;
@@ -856,6 +862,13 @@ static void wantPart(int c, const std::string& req) {
     reply(c, "200 OK", answer);
 }
 
+// فشل استلام الجزء: نطلبه من جديد فوراً بدل الانتظار 30 ثانية
+static void releaseJob(int seq) {
+    std::lock_guard<std::mutex> lock(relayLock);
+    for (size_t i = 0; i < jobs.size(); i++)
+        if (jobs[i]->seq == seq && !jobs[i]->done) jobs[i]->taken = 0;
+}
+
 // الموبايل يرسل الجزء المطلوب
 static void takePart(int c, const std::string& req) {
     int id = (int)number(req, "id="), seq = (int)number(req, "seq=");
@@ -872,7 +885,7 @@ static void takePart(int c, const std::string& req) {
     data.resize(len);
     while (got < len) {
         int n = recv(c, data.data() + got, len - got, 0);
-        if (n <= 0) return;
+        if (n <= 0) { releaseJob(seq); return; }
         got += n;
     }
     {
@@ -939,18 +952,19 @@ static void handle(int c) {
         "إرسال</button></form>" + msg +
         "<hr style='margin:28px 0'><h2>رفع ملف مباشر</h2><input id=f type=file accept='.pkg' style='width:100%;padding:14px 0'>"
         "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p>"
+        "<p style='color:#999'>للتحميل بدون إبقاء الصفحة مفتوحة: شغل تطبيق HTTP Server على الموبايل وحط رابط الملف فوق</p>"
         "<script>b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
         "b.disabled=true;var end='';"
         "var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator(),g=a.createGain();"
         "g.gain.value=0.01;o.frequency.value=30;o.connect(g);g.connect(a.destination);o.start();"
         "try{var r=await fetch('/start?size='+x.size+'&name='+encodeURIComponent(x.name),{method:'POST'});"
         "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
-        "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';"
+        "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';window.onbeforeunload=function(){return true};"
         "async function w(){var errors=0;while(!end){try{var t=await(await fetch('/want?id='+id)).text();errors=0;"
         "if(t=='done'||t=='fail'){end=t;break}if(t=='wait')continue;var p=t.split(' ').map(Number);"
         "await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:x.slice(p[1],p[1]+p[2])})}"
         "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
-        "await Promise.all([w(),w(),w()]);"
+        "await Promise.all([w(),w(),w(),w()]);window.onbeforeunload=null;"
         "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
         "}catch(e){s.textContent='تعذر الاتصال'}a.close();b.disabled=false}</script>";
     send(c, page.data(), page.size(), 0);
@@ -5907,7 +5921,9 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        if (xkmedia::videoDraw(r, now)) {
+        if (gState == 2) {
+            // خلفية سوداء أثناء التحميل
+        } else if (xkmedia::videoDraw(r, now)) {
             // الفيديو هو الخلفية
         } else if (covers.empty()) {
             for (int i = 0; i < 120; i++) {
