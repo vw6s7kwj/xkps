@@ -711,6 +711,7 @@ struct Job {
     time_t taken;
     bool done;
     std::vector<char> data;
+    bool urgent;   // PS4 ينتظره الآن
 };
 static std::mutex relayLock;
 static std::deque<std::shared_ptr<Job>> jobs;
@@ -799,10 +800,11 @@ static void serveFile(int c, const std::string& req) {
             {
                 std::lock_guard<std::mutex> lock(relayLock);
                 if (id != relayId) return;
-                // الجزء المطلوب أولاً ثم ثلاثة بعده
+                // الجزء المطلوب أولاً ثم واحد بعده
                 j = getJob(base);
+                j->urgent = true;
                 ready = j->done;
-                for (int k = 1; k <= 3 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
+                for (int k = 1; k <= 1 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
             }
             if (!ready) usleep(2000);
         }
@@ -856,8 +858,9 @@ static void wantPart(int c, const std::string& req) {
             }
             std::shared_ptr<Job> pick;
             time_t now = time(nullptr);
-            for (size_t i = 0; i < jobs.size() && !pick; i++)
-                if (!jobs[i]->done && now - jobs[i]->taken > 30) pick = jobs[i];
+            for (int any = 0; any < 2 && !pick; any++)   // المنتظَر أولاً
+                for (size_t i = 0; i < jobs.size() && !pick; i++)
+                    if ((any || jobs[i]->urgent) && !jobs[i]->done && now - jobs[i]->taken > 30) pick = jobs[i];
             if (pick) {
                 pick->taken = now;
                 answer = std::to_string(pick->seq) + " " + std::to_string(pick->off) + " " +
@@ -907,6 +910,23 @@ static void takePart(int c, const std::string& req) {
     reply(c, "200 OK", "ok");
 }
 
+static void speedTest(int c, const std::string& req) {
+    long long len = number(req, "Content-Length:");
+    if (len < 0) len = number(req, "content-length:");
+    size_t headEnd = req.find("\r\n\r\n");
+    if (headEnd == std::string::npos || len <= 0 || len > 16 * 1024 * 1024) { reply(c, "400 Bad Request", ""); return; }
+    timeval tv = {30, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    long long got = req.size() - headEnd - 4;
+    std::vector<char> trash(64 * 1024);
+    while (got < len) {
+        int n = recv(c, trash.data(), trash.size(), 0);
+        if (n <= 0) return;
+        got += n;
+    }
+    reply(c, "200 OK", "ok");
+}
+
 static void handle(int c) {
     timeval tv = {1, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -921,6 +941,7 @@ static void handle(int c) {
         req.compare(0, 8, "HEAD /f/") == 0) { serveFile(c, req); close(c); return; }
     if (req.compare(0, 12, "POST /start?") == 0) { startRelay(c, req); close(c); return; }
     if (req.compare(0, 10, "GET /want?") == 0) { wantPart(c, req); close(c); return; }
+    if (req.compare(0, 11, "POST /speed") == 0) { speedTest(c, req); close(c); return; }
     if (req.compare(0, 12, "POST /chunk?") == 0) { takePart(c, req); close(c); return; }
     bool head = req.compare(0, 12, "HEAD /m.json") == 0;
     if (head || req.compare(0, 11, "GET /m.json") == 0) {
@@ -959,9 +980,12 @@ static void handle(int c) {
         "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
         "إرسال</button></form>" + msg +
         "<hr style='margin:28px 0'><h2>رفع ملف مباشر</h2><input id=f type=file accept='.pkg' style='width:100%;padding:14px 0'>"
-        "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p>"
+        "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p><button id=q style='width:100%;padding:14px'>اختبار سرعة الشبكة</button><p id=m></p>"
         "<p style='color:#999'>للتحميل بدون إبقاء الصفحة مفتوحة: شغل تطبيق HTTP Server على الموبايل وحط رابط الملف فوق</p>"
-        "<script>b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
+        "<script>q.onclick=async function(){q.disabled=true;m.textContent='جاري الاختبار...';var t=Date.now();"
+        "try{await fetch('/speed',{method:'POST',body:new Uint8Array(4194304)});"
+        "m.textContent='الموبايل إلى PS4: '+(4000/(Date.now()-t)).toFixed(2)+' MB/s'}catch(e){m.textContent='فشل الاختبار'}q.disabled=false};"
+        "b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
         "b.disabled=true;var end='';"
         "var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator(),g=a.createGain();"
         "g.gain.value=0.01;o.frequency.value=30;o.connect(g);g.connect(a.destination);o.start();"
@@ -969,7 +993,7 @@ static void handle(int c) {
         "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
         "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';window.onbeforeunload=function(){return true};"
         "var sent=0,t0=Date.now();async function w(){var errors=0;while(!end){try{var t=await(await fetch('/want?id='+id)).text();errors=0;"
-        "if(t=='done'||t=='fail'){end=t;break}if(t=='wait')continue;var p=t.split(' ').map(Number);"
+        "if(t=='done'||t=='fail'){end=t;break}if(t=='wait')continue;var p=t.split(' ').map(Number);if(p.length!=3||!(p[2]>0))continue;"
         "await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:x.slice(p[1],p[1]+p[2])});sent+=p[2];s.textContent='سرعة إرسال الموبايل: '+(sent/1048576/((Date.now()-t0)/1000)).toFixed(2)+' MB/s - خلي الصفحة مفتوحة'}"
         "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
         "await Promise.all([w(),w(),w(),w()]);window.onbeforeunload=null;"
