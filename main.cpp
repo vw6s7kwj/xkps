@@ -1,3 +1,5 @@
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <chrono>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
@@ -794,6 +796,10 @@ static void serveFile(int c, const std::string& req) {
         h += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
              std::to_string(total) + "\r\n";
     h += "Connection: close\r\n\r\n";
+    // مخزن إرسال كبير وبدون تأخير Nagle حتى لا يختنق الإرسال إلى نظام PS4
+    int sendWindow = 2 * 1024 * 1024, noDelay = 1;
+    setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sendWindow, sizeof(sendWindow));
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
     if (!sendAll(c, h.data(), h.size()) || head) return;
 
     gReq++;
