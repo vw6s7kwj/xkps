@@ -1,6 +1,3 @@
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <chrono>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 #include <orbis/libkernel.h>
@@ -11,25 +8,34 @@
 #include <csignal>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cctype>
+#include <cmath>
+#include <chrono>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <string>
 #include <vector>
-#include "qrcodegen.hpp"
+#include <deque>
+#include <map>
+#include <utility>
+#include <functional>
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <exception>
 #include <ctime>
 #include <memory>
-#include <deque>
 #include <algorithm>
+#include "qrcodegen.hpp"
 #include "ui.h"
 
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
@@ -43,24 +49,23 @@ struct OrbisBgftDownloadParam {
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
 static const int PORT = 12800;
-static std::vector<std::string> queue;
+static std::deque<std::string> queue;
 static std::mutex queueLock;
 static std::atomic<size_t> gDone(0);   // عدد الروابط المنتهية
-static std::atomic<int> gRelayNow(0);   // رقم ملف الموبايل الجاري
-static std::string manifest;            // ملف وصف التنزيل الذي يقرأه نظام PS4
+static std::atomic<int> gRelayNow(0);  // رقم ملف الموبايل الجاري
+static std::string manifest;           // ملف وصف التنزيل الذي يقرأه نظام PS4
 static std::mutex manifestLock;
 
 struct BgftProgress {
-    unsigned int bits; int errorResult;
-    unsigned long length, transferred, lengthTotal, transferredTotal;
-    unsigned int numIndex, numTotal, restSec, restSecTotal;
-    int preparingPercent, localCopyPercent;
+    uint32_t bits; int32_t errorResult;
+    uint32_t length, transferred, lengthTotal, transferredTotal;
+    uint32_t numIndex, numTotal, restSec, restSecTotal;
+    int32_t preparingPercent, localCopyPercent;
     char spare[64];
 };
 static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ بدء التطبيق
 static std::atomic<int> gTask(-1);
-static std::atomic<unsigned long> gDlDone(0), gDlTotal(0);   // تقدم التحميل إلى الجهاز
-static std::atomic<bool> gDlPause(false), gDlCancel(false);
+static std::atomic<bool> gDlPause(false), gDlCancel(false);   // تحكم التحميل المحلي
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
@@ -75,11 +80,54 @@ static void setName(const std::string& n) {
     std::lock_guard<std::mutex> lock(nameLock);
     gName = n;
 }
+static std::string getName() {
+    std::lock_guard<std::mutex> lock(nameLock);
+    return gName;
+}
 static int (*gProgress)(int, BgftProgress*) = nullptr;
 static int (*gPause)(int) = nullptr;
 static int (*gResume)(int) = nullptr;
 static int (*gStop)(int) = nullptr;
 static int (*gRemove)(int) = nullptr;
+
+// ===== حالة عامة للتقدّم والأخطاء (تقرأها صفحة الهاتف وشاشة PS4) =====
+static std::atomic<unsigned long long> gProgDone(0), gProgTotal(0);
+static std::atomic<unsigned long long> gSpeedBps(0);
+static std::atomic<bool> gPaused(false);
+static std::atomic<int> gStage(0);    // 0 جاهز، 1 فحص، 2 تحميل، 3 تسجيل، 4 تثبيت، 5 اكتمل، 6 فشل
+static std::atomic<int> gMode(0);     // 0 لا شيء، 1 BGFT من رابط، 2 BGFT عبر الهاتف، 3 تحميل محلي
+static std::atomic<bool> gAlreadyInstalled(false);
+static std::atomic<int> gCancelGen(0);
+static std::mutex errLock;
+static std::string gError;
+static std::mutex linkLock;
+static std::string gLink;
+static std::mutex taskLock;
+static std::string gTaskUrl;
+static long long gTaskSize = 0;
+static bool gTaskRange = true;
+
+static void setError(const std::string& e) {
+    std::lock_guard<std::mutex> l(errLock);
+    gError = e;
+}
+static std::string getError() {
+    std::lock_guard<std::mutex> l(errLock);
+    return gError;
+}
+static void setLink(const std::string& u) {
+    std::lock_guard<std::mutex> l(linkLock);
+    gLink = u;
+}
+static std::string getLink() {
+    std::lock_guard<std::mutex> l(linkLock);
+    return gLink;
+}
+
+static unsigned long long nowMs() {
+    using namespace std::chrono;
+    return (unsigned long long)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 // إشعار على شاشة PS4 لمعرفة أين يتوقف التطبيق
 static void notify(const char* text) {
@@ -170,6 +218,7 @@ static std::string localIp() {
         getsockname(s, (sockaddr*)&me, &n) == 0)
         inet_ntop(AF_INET, &me.sin_addr, buf, sizeof(buf));
     if (s >= 0) close(s);
+    if (buf[0] == 0) return "127.0.0.1";   // احتياطي إذا لم تتوفر واجهة شبكة
     return buf;
 }
 
@@ -177,14 +226,12 @@ static int startServer() {
     int s = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     if (s < 0) return -1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-    // مخازن كبيرة قبل listen حتى ترثها كل الاتصالات (أساس السرعة)
-    int window = 2 * 1024 * 1024;
-    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
-    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    int buf = 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     sockaddr_in a = {};
     a.sin_family = AF_INET; a.sin_port = htons(PORT);
-    if (bind(s, (sockaddr*)&a, sizeof(a)) || listen(s, 64)) { close(s); return -1; }
+    if (bind(s, (sockaddr*)&a, sizeof(a)) || listen(s, 16)) { close(s); return -1; }
     return s;
 }
 
@@ -205,8 +252,48 @@ static std::string decode(const std::string& in) {
     return out;
 }
 
+static std::string trimStr(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && ((unsigned char)s[a] <= 32)) a++;
+    while (b > a && ((unsigned char)s[b - 1] <= 32)) b--;
+    return s.substr(a, b - a);
+}
+
+static std::string toLowerStr(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static bool containsCI(const std::string& hay, const char* needle) {
+    return toLowerStr(hay).find(toLowerStr(needle)) != std::string::npos;
+}
+
+static bool startsWith(const std::string& s, const char* p) {
+    size_t n = strlen(p);
+    return s.size() >= n && s.compare(0, n, p) == 0;
+}
+
+static std::string jsonEscape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+                else o += (char)c;
+        }
+    }
+    return o;
+}
+
 template <typename F>
 static bool symbol(int module, const char* name, F& fn) {
+    if (module <= 0) return false;
     void* addr = nullptr;
     if (sceKernelDlsym(module, name, &addr) != 0 || !addr) return false;
     fn = reinterpret_cast<F>(addr);
@@ -215,106 +302,470 @@ static bool symbol(int module, const char* name, F& fn) {
 
 static int loadModule(const char* file);
 
+// ===== طبقة HTTP (sceHttp) مع اتباع التحويلات وقراءة الترويسات =====
 static int (*hConn)(int, const char*, int);
 static int (*hReq)(int, int, const char*, uint64_t);
 static int (*hSend)(int, const void*, size_t);
 static int (*hStatus)(int, int*);
 static int (*hLength)(int, int*, uint64_t*);
-static int (*hRead)(int, void*, size_t);
+static int (*hRead)(int, void*, uint32_t);
 static int (*hHeader)(int, const char*, const char*, uint32_t);
 static int (*hDelReq)(int);
 static int (*hDelConn)(int);
+static int (*pCreateTemplate)(int, const char*, int, int) = nullptr;
+static int (*pSetHeaderMax)(int, size_t) = nullptr;
+static int (*pSetAutoRedirect)(int, int) = nullptr;
+static int (*pDisableOption)(int, uint32_t) = nullptr;
+static int (*pSetRecvTimeout)(int, uint32_t) = nullptr;
+static int (*pSetConnTimeout)(int, uint32_t) = nullptr;
+static int (*pAllHeaders)(int, char**, size_t*) = nullptr;
+static int (*pDelTemplate)(int) = nullptr;
+static int hLib = -1;
 static int hTemplate = -1;
+static std::mutex httpLock;
+
+static int createTemplateRaw() {
+    if (hLib < 0 || !pCreateTemplate) return -1;
+    int t = pCreateTemplate(hLib, "XKPS", 2, 1);
+    if (t < 0) return -1;
+    if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
+    if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
+    if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
+    if (pSetRecvTimeout) pSetRecvTimeout(t, 30u * 1000u * 1000u);
+    if (pSetConnTimeout) pSetConnTimeout(t, 15u * 1000u * 1000u);
+    return t;
+}
+
+static int makeHttpTemplate() {
+    std::lock_guard<std::mutex> lk(httpLock);
+    if (hLib < 0 || !pCreateTemplate) {
+        int net = loadModule("libSceNet.sprx"), ssl = loadModule("libSceSsl.sprx"),
+            http = loadModule("libSceHttp.sprx");
+        int (*pool)(const char*, int, int) = nullptr;
+        int (*sslInit)(size_t) = nullptr;
+        int (*init)(int, int, size_t) = nullptr;
+        if (!symbol(net, "sceNetPoolCreate", pool) || !symbol(ssl, "sceSslInit", sslInit) ||
+            !symbol(http, "sceHttpInit", init) || !symbol(http, "sceHttpCreateTemplate", pCreateTemplate) ||
+            !symbol(http, "sceHttpCreateConnectionWithURL", hConn) ||
+            !symbol(http, "sceHttpCreateRequestWithURL", hReq) ||
+            !symbol(http, "sceHttpSendRequest", hSend) ||
+            !symbol(http, "sceHttpGetStatusCode", hStatus) ||
+            !symbol(http, "sceHttpGetResponseContentLength", hLength) ||
+            !symbol(http, "sceHttpReadData", hRead) ||
+            !symbol(http, "sceHttpAddRequestHeader", hHeader) ||
+            !symbol(http, "sceHttpDeleteRequest", hDelReq) ||
+            !symbol(http, "sceHttpDeleteConnection", hDelConn)) return -1;
+        symbol(http, "sceHttpSetResponseHeaderMaxSize", pSetHeaderMax);
+        symbol(http, "sceHttpSetAutoRedirect", pSetAutoRedirect);
+        symbol(http, "sceHttpsDisableOption", pDisableOption);
+        symbol(http, "sceHttpSetRecvTimeOut", pSetRecvTimeout);
+        if (!pSetRecvTimeout) symbol(http, "sceHttpSetRecvTimeout", pSetRecvTimeout);
+        symbol(http, "sceHttpSetConnectTimeOut", pSetConnTimeout);
+        if (!pSetConnTimeout) symbol(http, "sceHttpSetConnectTimeout", pSetConnTimeout);
+        symbol(http, "sceHttpGetAllResponseHeaders", pAllHeaders);
+        symbol(http, "sceHttpDeleteTemplate", pDelTemplate);
+
+        int mem = pool("xkps", 1024 * 1024, 0);
+        int ctx = sslInit(512 * 1024);
+        int lib = init(mem, ctx, 1024 * 1024);
+        if (mem < 0 || ctx < 0 || lib < 0) return -1;
+        hLib = lib;
+    }
+    if (hTemplate < 0) hTemplate = createTemplateRaw();
+    return createTemplateRaw();
+}
 
 static bool httpInit() {
     if (hTemplate >= 0) return true;
-    int net = loadModule("libSceNet.sprx"), ssl = loadModule("libSceSsl.sprx"),
-        http = loadModule("libSceHttp.sprx");
-    int (*pool)(const char*, int, int);
-    int (*sslInit)(size_t);
-    int (*init)(int, int, size_t);
-    int (*tmpl)(int, const char*, int, int);
-    if (!symbol(net, "sceNetPoolCreate", pool) || !symbol(ssl, "sceSslInit", sslInit) ||
-        !symbol(http, "sceHttpInit", init) || !symbol(http, "sceHttpCreateTemplate", tmpl) ||
-        !symbol(http, "sceHttpCreateConnectionWithURL", hConn) ||
-        !symbol(http, "sceHttpCreateRequestWithURL", hReq) ||
-        !symbol(http, "sceHttpSendRequest", hSend) ||
-        !symbol(http, "sceHttpGetStatusCode", hStatus) ||
-        !symbol(http, "sceHttpGetResponseContentLength", hLength) ||
-        !symbol(http, "sceHttpReadData", hRead) ||
-        !symbol(http, "sceHttpAddRequestHeader", hHeader) ||
-        !symbol(http, "sceHttpDeleteRequest", hDelReq) ||
-        !symbol(http, "sceHttpDeleteConnection", hDelConn)) return false;
-    int mem = pool("xkps", 64 * 1024, 0);
-    int ctx = sslInit(512 * 1024);
-    int lib = init(mem, ctx, 512 * 1024);
-    if (mem < 0 || ctx < 0 || lib < 0) return false;
-    hTemplate = tmpl(lib, "XKPS", 2, 1);
-    // ردود بعض المواقع (مثل GitHub) أكبر من الحد الافتراضي 0x80431073
-    int (*headerMax)(int, size_t);
-    if (hTemplate >= 0 && symbol(http, "sceHttpSetResponseHeaderMaxSize", headerMax))
-        headerMax(hTemplate, 64 * 1024);
-    // نتبع تحويلات الروابط (301/302)
-    int (*redirect)(int, int);
-    if (hTemplate >= 0 && symbol(http, "sceHttpSetAutoRedirect", redirect))
-        redirect(hTemplate, 1);
-    // شهادات PS4 قديمة: بدون هذا تفشل كثير من روابط https
-    int (*noCheck)(int, uint32_t);
-    if (hTemplate >= 0 && symbol(http, "sceHttpsDisableOption", noCheck))
-        noCheck(hTemplate, 0x3D);
-    return hTemplate >= 0;
+    return makeHttpTemplate() >= 0;
 }
 
-// method: 0 = GET, 2 = HEAD
+static bool headerValue(const std::string& headers, const char* key, std::string& out) {
+    std::string k = toLowerStr(key) + ":";
+    for (size_t i = 0; i < headers.size();) {
+        size_t e = headers.find('\n', i);
+        if (e == std::string::npos) e = headers.size();
+        std::string line = headers.substr(i, e - i);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.size() > k.size() && toLowerStr(line.substr(0, k.size())) == k) {
+            std::string v = line.substr(k.size());
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+            out = v;
+            return true;
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+// طلب HTTP خام. يعيد كود HTTP (>=100) أو خطأ سالب. الترويسات تُملأ إن توفرت.
+static int httpRequestEx(const std::string& url, int tmpl, int method,
+                         unsigned char* out, size_t want, unsigned long long from,
+                         long long* outLength, size_t* gotOut,
+                         std::string* headersOut, std::string* errOut) {
+    if (gotOut) *gotOut = 0;
+    if (outLength) *outLength = -1;
+    if (errOut) errOut->clear();
+    if (headersOut) headersOut->clear();
+    if (tmpl < 0) tmpl = hTemplate;
+    if (tmpl < 0) {
+        if (!httpInit()) { if (errOut) *errOut = "http init failed"; return -1; }
+        tmpl = hTemplate;
+    }
+    int c = hConn(tmpl, url.c_str(), 0);
+    if (c < 0) { if (errOut) *errOut = "connect failed"; return c; }
+    int q = hReq(c, method, url.c_str(), 0);
+    int code = -1;
+    if (q >= 0) {
+        if (out && want > 0) {
+            std::string range = "bytes=" + std::to_string(from) + "-" +
+                                std::to_string(from + (unsigned long long)want - 1);
+            hHeader(q, "Range", range.c_str(), 0);
+        }
+        hHeader(q, "Accept-Encoding", "identity", 0);
+        int ret = hSend(q, nullptr, 0);
+        if (ret < 0) {
+            if (errOut) *errOut = "send failed";
+            code = ret;
+        } else if (hStatus(q, &code) < 0) {
+            if (errOut) *errOut = "status failed";
+            code = -2;
+        } else {
+            if (headersOut && pAllHeaders) {
+                char* hb = nullptr;
+                size_t hs = 0;
+                if (pAllHeaders(q, &hb, &hs) == 0 && hb && hs > 0) {
+                    size_t limit = hs > 16384 ? 16384 : hs;
+                    headersOut->assign(hb, limit);
+                }
+            }
+            if (outLength) {
+                int kind = -1;
+                uint64_t len = 0;
+                if (hLength(q, &kind, &len) >= 0 && kind == 0) *outLength = (long long)len;
+            }
+            if (out && want > 0 && method != 2) {
+                size_t got = 0;
+                while (got < want) {
+                    int n = hRead(q, out + got, (uint32_t)(want - got));
+                    if (n <= 0) break;
+                    got += (size_t)n;
+                }
+                if (gotOut) *gotOut = got;
+            }
+        }
+        hDelReq(q);
+    } else {
+        if (errOut) *errOut = "request failed";
+        code = q;
+    }
+    hDelConn(c);
+    return code;
+}
+
+// نسخة مبسطة للاستخدام الداخلي (تقرأ ترويسة PKG وأجزاء منها)
 static std::string request(const std::string& url, int method, long long* size,
                            unsigned char* out, size_t want,
                            unsigned long long from = 0) {
-    if (!httpInit()) return "http init failed";
-    int c = hConn(hTemplate, url.c_str(), 0);
-    if (c < 0) return "connect failed";
-    int q = hReq(c, method, url.c_str(), 0);
-    std::string result = "request failed";
-    if (q >= 0) {
-        if (out) {
-            std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(from + want - 1);
-            hHeader(q, "Range", range.c_str(), 0);
-        }
-        int ret = hSend(q, nullptr, 0), code = 0;
-        if (ret < 0) {
-            char m[48];
-            snprintf(m, sizeof(m), "send failed 0x%08X", (unsigned)ret);
-            result = m;
-        } else if (hStatus(q, &code) < 0 || (code != 206 && (code != 200 || from != 0))) {
-            result = "server code " + std::to_string(code);
-        } else {
-            result = "OK";
-            if (size) {
-                int kind = -1;
-                uint64_t len = 0;
-                *size = (hLength(q, &kind, &len) >= 0 && kind == 0) ? (long long)len : 0;
-            }
-            size_t got = 0;
-            while (out && got < want) {
-                int n = hRead(q, out + got, want - got);
-                if (n <= 0) break;
-                got += n;
-            }
-            if (out && got < want) result = "short read";
-        }
-        hDelReq(q);
-    }
-    hDelConn(c);
-    return result;
+    long long len = -1;
+    size_t got = 0;
+    std::string err;
+    int code = httpRequestEx(url, -1, method, out, want, from, &len, &got, nullptr, &err);
+    if (code < 100) return err.empty() ? "connect failed" : err;
+    if (code != 206 && (code != 200 || from != 0)) return "server code " + std::to_string(code);
+    if (size) *size = len > 0 ? len : 0;
+    if (out && got < want) return "short read";
+    return "OK";
 }
 
-static std::string checkLink(const std::string& url, long long& size) {
-    if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) return "bad link";
-    for (unsigned char ch : url) if (ch <= 32) return "bad link (spaces)";
-    // بعض المواقع ترفض HEAD: نكمل ونفحص ترويسة PKG مباشرة
-    if (request(url, 2, &size, nullptr, 0) != "OK") size = 0;
-    std::string file = url.substr(0, url.find('?'));
-    file = decode(file.substr(file.rfind('/') + 1));
-    return "OK " + file.substr(0, 200) + " - " + std::to_string(size / 1048576) + " MB";
+static unsigned int be32(const unsigned char* p);
+static unsigned int le32(const unsigned char* p);
+
+// ===== التحقق من الرابط واتباع التحويلات =====
+struct LinkCheck {
+    bool ok = false;
+    long long size = 0;
+    bool rangeOk = false;
+    std::string url;
+    std::string fileName;
+    std::string contentType;
+    int code = 0;
+    std::string error;
+};
+
+static std::string fileNameFromUrl(const std::string& url) {
+    std::string u = url.substr(0, url.find('?'));
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    size_t p = u.rfind('/');
+    std::string f = p == std::string::npos ? u : u.substr(p + 1);
+    f = decode(f);
+    for (char& c : f) if ((unsigned char)c < 32 || c == '"' || c == '\\' || c == '/' || c == '?' || c == '*') c = '_';
+    if (f.empty()) f = "game.pkg";
+    return f;
+}
+
+static std::string filenameFromDisposition(const std::string& d) {
+    std::string low = toLowerStr(d);
+    size_t p = low.find("filename*=");
+    if (p != std::string::npos) {
+        size_t e = d.find(';', p);
+        std::string v = d.substr(p + 10, e == std::string::npos ? std::string::npos : e - p - 10);
+        size_t q = v.find("''");
+        if (q != std::string::npos) v = v.substr(q + 2);
+        return decode(v);
+    }
+    p = low.find("filename=");
+    if (p != std::string::npos) {
+        size_t e = d.find(';', p);
+        std::string v = trimStr(d.substr(p + 9, e == std::string::npos ? std::string::npos : e - p - 9));
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+        return v;
+    }
+    return "";
+}
+
+static std::string normalizeLink(std::string raw) {
+    raw = trimStr(raw);
+    if (raw.empty() || raw.size() > 2048) return "";
+    // إزالة أي محارف تحكم
+    for (unsigned char c : raw) if (c < 32 || c == 127) return "";
+    std::string low = toLowerStr(raw);
+    if (low.compare(0, 7, "http://") != 0 && low.compare(0, 8, "https://") != 0) {
+        if (raw.find("://") != std::string::npos) return "";   // بروتوكول غير مدعوم
+        if (raw.find(' ') != std::string::npos || raw.find('<') != std::string::npos) return "";
+        if (raw.find('.') == std::string::npos) return "";
+        raw = "https://" + raw;   // يقبل روابط AkiraBox بدون بروتوكول
+    }
+    for (char c : raw) if (c == ' ' || c == '\t') return "";
+    return raw;
+}
+
+static std::string httpErrorAr(int code) {
+    if (code == 401 || code == 403)
+        return "الرابط يتطلب صلاحيات أو تسجيل دخول (HTTP " + std::to_string(code) + ")";
+    if (code == 404) return "الرابط غير موجود (HTTP 404)";
+    if (code == 410) return "الملف غير متاح حالياً (HTTP 410)";
+    if (code == 429) return "الخادم يحد عدد الطلبات — حاول بعد قليل (HTTP 429)";
+    if (code == 405 || code == 501) return "الخادم لا يدعم طريقة القراءة هذه (HTTP " + std::to_string(code) + ")";
+    if (code >= 500) return "خطأ في الخادم (HTTP " + std::to_string(code) + ")";
+    return "فشل طلب الرابط (HTTP " + std::to_string(code) + ")";
+}
+
+static bool looksHtml(const unsigned char* b, size_t n) {
+    size_t i = 0;
+    while (i < n && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t')) i++;
+    if (i >= n) return false;
+    if (b[i] != '<') return false;
+    size_t len = n - i < 64 ? n - i : 64;
+    std::string head((const char*)b + i, len);
+    return containsCI(head, "<html") || containsCI(head, "<!doctype") || containsCI(head, "<head") ||
+           containsCI(head, "<meta") || containsCI(head, "<body") || containsCI(head, "<script");
+}
+
+static std::string resolveAgainst(const std::string& base, const std::string& loc) {
+    if (loc.compare(0, 7, "http://") == 0 || loc.compare(0, 8, "https://") == 0) return loc;
+    if (loc.compare(0, 2, "//") == 0) {
+        std::string scheme = toLowerStr(base).compare(0, 6, "https:") == 0 ? "https:" : "http:";
+        return scheme + loc;
+    }
+    size_t p = base.find("://");
+    if (p == std::string::npos) return loc;
+    if (loc[0] == '/') {
+        size_t slash = base.find('/', p + 3);
+        std::string origin = slash == std::string::npos ? base : base.substr(0, slash);
+        return origin + loc;
+    }
+    size_t slash = base.rfind('/');
+    return (slash == std::string::npos ? base + "/" : base.substr(0, slash + 1)) + loc;
+}
+
+static std::vector<std::string> extractCandidates(const std::string& html, const std::string& base) {
+    std::vector<std::string> out;
+    auto add = [&](std::string u) {
+        while (true) {
+            size_t a = u.find("&amp;");
+            if (a == std::string::npos) break;
+            u.replace(a, 5, "&");
+        }
+        while (!u.empty() && (u.back() == ',' || u.back() == '.' || u.back() == ';')) u.pop_back();
+        if (u.empty() || u.size() > 1500) return;
+        u = resolveAgainst(base, u);
+        std::string low = toLowerStr(u);
+        if (low.compare(0, 7, "http://") != 0 && low.compare(0, 8, "https://") != 0) return;
+        bool interesting = low.find("akirabox") != std::string::npos ||
+                           low.find(".pkg") != std::string::npos ||
+                           low.find("download") != std::string::npos ||
+                           low.find("/dl/") != std::string::npos ||
+                           low.find("/file/") != std::string::npos;
+        if (!interesting) return;
+        for (const auto& x : out) if (x == u) return;
+        if (out.size() < 8) out.push_back(u);
+    };
+    std::string low = toLowerStr(html);
+    // روابط نسبية في href / src / action / data-url
+    for (const char* attr : {"href=", "src=", "action=", "data-url="}) {
+        size_t pos = 0;
+        size_t alen = strlen(attr);
+        while ((pos = low.find(attr, pos)) != std::string::npos && out.size() < 8) {
+            size_t s0 = pos + alen;
+            if (s0 < html.size() && (html[s0] == '"' || html[s0] == '\'')) s0++;
+            size_t e0 = s0;
+            while (e0 < html.size() && html[e0] != '"' && html[e0] != '\'' && html[e0] != '>' &&
+                   html[e0] != ' ' && (unsigned char)html[e0] > 32) e0++;
+            if (e0 > s0) add(html.substr(s0, e0 - s0));
+            pos = e0 > pos ? e0 : pos + 1;
+        }
+    }
+    for (const char* proto : {"https://", "http://"}) {
+        size_t pos = 0;
+        while ((pos = html.find(proto, pos)) != std::string::npos && out.size() < 8) {
+            size_t e = pos;
+            while (e < html.size()) {
+                unsigned char c = (unsigned char)html[e];
+                if (c == '"' || c == '\'' || c == '<' || c == '>' || c <= 32 || c == '\\' || c == ')') break;
+                e++;
+            }
+            add(html.substr(pos, e - pos));
+            pos = e > pos ? e : pos + 1;
+        }
+    }
+    // meta refresh أو location.href
+    size_t m = low.find("url=");
+    while (m != std::string::npos && out.size() < 8) {
+        size_t s = m + 4;
+        while (s < html.size() && (html[s] == ' ' || html[s] == '"' || html[s] == '\'')) s++;
+        size_t e = s;
+        while (e < html.size() && html[e] != '"' && html[e] != '\'' && html[e] != '>' && html[e] != ' ' && (unsigned char)html[e] > 32) e++;
+        if (e > s) add(html.substr(s, e - s));
+        m = low.find("url=", m + 4);
+    }
+    return out;
+}
+
+static bool checkLink(const std::string& input, LinkCheck& info) {
+    std::string cur = normalizeLink(input);
+    if (cur.empty()) {
+        info.error = "الرجاء إدخال رابط صالح (HTTP/HTTPS أو AkiraBox)";
+        return false;
+    }
+    for (int hop = 0; hop < 4; hop++) {
+        unsigned char head[4096];
+        size_t got = 0;
+        long long len = -1;
+        std::string headers, err;
+        int code = httpRequestEx(cur, -1, 0, head, sizeof(head), 0, &len, &got, &headers, &err);
+
+        if (code >= 300 && code < 400) {
+            std::string loc;
+            if (headerValue(headers, "location", loc) && !loc.empty()) {
+                cur = resolveAgainst(cur, trimStr(loc));
+                continue;
+            }
+        }
+        if (code < 100) {
+            info.error = "تعذر الاتصال بالخادم — تحقق من الرابط والإنترنت";
+            return false;
+        }
+        if (code == 416 || code == 400) {
+            // بعض الخوادم ترفض Range على الملفات الصغيرة: نعيد بدون Range
+            got = 0; len = -1; headers.clear(); err.clear();
+            code = httpRequestEx(cur, -1, 0, head, 1024, 0, &len, &got, &headers, &err);
+            if (code < 100) {
+                info.error = "تعذر الاتصال بالخادم — تحقق من الرابط والإنترنت";
+                return false;
+            }
+        }
+        info.code = code;
+        if (code != 200 && code != 206) {
+            info.error = httpErrorAr(code);
+            return false;
+        }
+
+        std::string ct;
+        headerValue(headers, "content-type", ct);
+        std::string ctLow = toLowerStr(ct);
+        bool html = ctLow.find("text/html") != std::string::npos ||
+                    ctLow.find("application/xhtml") != std::string::npos ||
+                    looksHtml(head, got);
+        if (html) {
+            if (hop >= 3) { info.error = "عدد كبير من التحويلات في الرابط"; return false; }
+            // صفحة ويب: نجلب محتواها ونبحث عن رابط تحميل مباشر (خاصة AkiraBox)
+            std::vector<unsigned char> page(196608);
+            size_t pgot = 0;
+            long long plen = -1;
+            std::string pheaders, perr;
+            int pc = httpRequestEx(cur, -1, 0, page.data(), page.size(), 0, &plen, &pgot, &pheaders, &perr);
+            if (pc < 100 || pgot == 0) {
+                info.error = "تعذر قراءة صفحة الرابط";
+                return false;
+            }
+            std::string body((const char*)page.data(), pgot);
+            auto cands = extractCandidates(body, cur);
+            if (!cands.empty()) {
+                cur = cands[0];
+                continue;
+            }
+            std::string lowBody = toLowerStr(body);
+            if (lowBody.find("login") != std::string::npos || lowBody.find("sign in") != std::string::npos ||
+                lowBody.find("password") != std::string::npos || body.find("تسجيل الدخول") != std::string::npos)
+                info.error = "الرابط يتطلب تسجيل دخول — افتحه في المتصفح وانسخ رابط التحميل المباشر";
+            else
+                info.error = "الرابط صفحة ويب وليس رابط ملف PKG مباشر (انسخ رابط التحميل المباشر)";
+            return false;
+        }
+
+        if (got < 4) {
+            info.error = "الملف فارغ أو تالف";
+            return false;
+        }
+        if (!(head[0] == 0x7F && head[1] == 'C' && head[2] == 'N' && head[3] == 'T')) {
+            info.error = "الملف ليس ملف PKG صالحاً";
+            return false;
+        }
+
+        long long total = -1;
+        if (code == 200 && len > 0) total = len;
+        if (total <= 0) {
+            std::string cr;
+            if (headerValue(headers, "content-range", cr)) {
+                size_t sl = cr.find('/');
+                if (sl != std::string::npos) {
+                    long long v = atoll(cr.c_str() + sl + 1);
+                    if (v > 0) total = v;
+                }
+            }
+        }
+        if (total <= 0) {
+            // HEAD لمعرفة الحجم الكلي
+            long long hlen = -1;
+            size_t hgot = 0;
+            std::string herr;
+            int hc = httpRequestEx(cur, -1, 2, nullptr, 0, 0, &hlen, &hgot, nullptr, &herr);
+            if (hc == 200 && hlen > 0) total = hlen;
+        }
+        if (total <= 0 && got >= 0x438)
+            total = ((long long)be32(head + 0x430) << 32) | be32(head + 0x434);
+        if (total <= 0) {
+            info.error = "تعذر تحديد حجم الملف";
+            return false;
+        }
+
+        info.ok = true;
+        info.size = total;
+        info.code = code;
+        info.rangeOk = (code == 206);
+        info.url = cur;
+        info.contentType = ct;
+        std::string disp, fn;
+        if (headerValue(headers, "content-disposition", disp)) fn = filenameFromDisposition(disp);
+        if (fn.empty()) fn = fileNameFromUrl(cur);
+        for (char& c : fn)
+            if ((unsigned char)c < 32 || c == '"' || c == '\\' || c == '/' || c == '?' || c == '*') c = '_';
+        info.fileName = fn;
+        return true;
+    }
+    info.error = "عدد كبير من التحويلات في الرابط";
+    return false;
 }
 
 static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
@@ -441,50 +892,320 @@ static bool jailbreak() {
     return done;
 }
 
-// يحمل الملف كامل إلى الجهاز قبل التثبيت
-static std::string downloadFile(const std::string& url, long long size, const std::string& path) {
-    static bool cleaned = false;
-    if (!cleaned) {                  // نحذف ملفات التحميل القديمة أول مرة
-        if (DIR* dir = opendir("/user/data")) {
-            while (dirent* e = readdir(dir))
-                if (strncmp(e->d_name, "xkps_", 5) == 0)
-                    remove((std::string("/user/data/") + e->d_name).c_str());
-            closedir(dir);
-        }
-        cleaned = true;
+// ===== تحميل محلي متعدد الأجزاء مع استكمال ومحاولات إعادة =====
+static std::string dlFailAr(const std::string& ar, const std::string& log) {
+    setError(ar);
+    return log;
+}
+
+static void cleanOldDownloads(const std::string& keep) {
+    DIR* dir = opendir("/user/data");
+    if (!dir) return;
+    while (dirent* e = readdir(dir)) {
+        if (strncmp(e->d_name, "xkps_", 5) != 0) continue;
+        if (strstr(e->d_name, "state") != nullptr) continue;
+        std::string p = std::string("/user/data/") + e->d_name;
+        if (p != keep && p != keep + ".done") remove(p.c_str());
     }
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0777);
-    if (fd < 0) return "download: cannot create file";
-    static unsigned char buf[2 * 1024 * 1024];
-    gDlDone = 0;
-    gDlTotal = (unsigned long)size;
-    gDlPause = false;
-    gDlCancel = false;
-    gState = 2;
-    std::string error;
-    long long off = 0;
+    closedir(dir);
+}
+
+static int httpRangeFetch(int tmpl, const std::string& url, long long from, long long len,
+                          unsigned char* buf, size_t& got, std::string* err) {
+    got = 0;
+    if (err) err->clear();
+    if (tmpl < 0) tmpl = hTemplate;
+    int c = hConn(tmpl, url.c_str(), 0);
+    if (c < 0) { if (err) *err = "connect failed"; return (int)c; }
+    int q = hReq(c, 0, url.c_str(), 0);
+    int code = -1;
+    if (q >= 0) {
+        std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(from + len - 1);
+        hHeader(q, "Range", range.c_str(), 0);
+        hHeader(q, "Accept-Encoding", "identity", 0);
+        int ret = hSend(q, nullptr, 0);
+        if (ret < 0) {
+            if (err) *err = "send failed";
+            code = ret;
+        } else if (hStatus(q, &code) < 0) {
+            if (err) *err = "status failed";
+            code = -2;
+        } else if (code == 206 || code == 200) {
+            size_t want = (size_t)len;
+            while (got < want) {
+                int n = hRead(q, buf + got, (uint32_t)(want - got));
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+        }
+        hDelReq(q);
+    } else {
+        code = q;
+    }
+    hDelConn(c);
+    return code;
+}
+
+struct DlPart { long long start, end, pos; };
+
+static std::string downloadSingle(const std::string& url, long long size, const std::string& path,
+                                  long long have) {
+    int tmpl = makeHttpTemplate();
+    if (tmpl < 0) return dlFailAr("تعذر تهيئة الاتصال بالشبكة", "download: template");
+    int wfd = open(path.c_str(), O_WRONLY);
+    if (wfd < 0) return dlFailAr("تعذر إنشاء ملف التحميل على الجهاز", "download: open file");
+    const size_t BUF = 256 * 1024;
+    unsigned char* buf = (unsigned char*)malloc(BUF);
+    if (!buf) { close(wfd); return dlFailAr("الذاكرة غير كافية", "download: no memory"); }
+    long long pos = have;
+    gProgDone = (unsigned long long)have;
+    gProgTotal = (unsigned long long)size;
+    std::string result = "OK";
     int fails = 0;
-    while (off < size && error.empty()) {
-        if (gDlCancel) { error = "download: cancelled"; break; }
-        if (gDlPause) { usleep(200000); continue; }
-        size_t want = (size_t)std::min<long long>(sizeof(buf), size - off);
-        std::string r = request(url, 0, nullptr, buf, want, off);
-        if (r != "OK") {             // نعيد المحاولة من نفس المكان
-            if (++fails >= 10) error = "download: " + r;
-            else sleep(2);
+    while (pos < size && !gDlCancel) {
+        if (gDlPause) { usleep(150000); continue; }
+        if (gDlCancel) break;
+        int c = hConn(tmpl, url.c_str(), 0);
+        if (c < 0) {
+            if (++fails >= 12) { result = "download: connect failed"; break; }
+            sleep(1);
             continue;
         }
-        fails = 0;
-        for (size_t w = 0; w < want;) {
-            ssize_t n = write(fd, buf + w, want - w);
-            if (n <= 0) { error = "download: write failed (no space?)"; break; }
-            w += n;
+        int q = hReq(c, 0, url.c_str(), 0);
+        if (q < 0) { hDelConn(c); if (++fails >= 12) { result = "download: request failed"; break; } sleep(1); continue; }
+        hHeader(q, "Accept-Encoding", "identity", 0);
+        int ret = hSend(q, nullptr, 0), code = 0;
+        if (ret < 0 || hStatus(q, &code) < 0 || code != 200) {
+            hDelReq(q);
+            hDelConn(c);
+            if (++fails >= 12) { result = "download: server code " + std::to_string(code); break; }
+            sleep(1);
+            continue;
         }
-        off += want;
-        gDlDone = (unsigned long)off;
+        long long skip = pos;
+        bool ok = true;
+        while (skip > 0 && !gDlCancel) {
+            if (gDlPause) { usleep(150000); continue; }
+            int n = hRead(q, buf, (uint32_t)std::min<long long>((long long)BUF, skip));
+            if (n <= 0) { ok = false; break; }
+            skip -= n;
+        }
+        while (ok && pos < size && !gDlCancel) {
+            if (gDlPause) { usleep(150000); continue; }
+            long long want = std::min<long long>((long long)BUF, size - pos);
+            int n = hRead(q, buf, (uint32_t)want);
+            if (n <= 0) { ok = false; break; }
+            lseek(wfd, pos, SEEK_SET);
+            long long w = 0;
+            while (w < n) {
+                ssize_t k = write(wfd, buf + w, (size_t)(n - w));
+                if (k <= 0) { ok = false; result = "download: write failed"; break; }
+                w += k;
+            }
+            if (!ok) break;
+            pos += n;
+            gProgDone = (unsigned long long)pos;
+        }
+        hDelReq(q);
+        hDelConn(c);
+        if (result != "OK") break;
+        if (ok && pos >= size) { fails = 0; break; }
+        if (++fails >= 12) { result = "download: repeated failures"; break; }
+        usleep(500000);
     }
-    close(fd);
-    if (!error.empty()) { remove(path.c_str()); return error; }
+    free(buf);
+    close(wfd);
+    if (pDelTemplate) pDelTemplate(tmpl);
+    if (gDlCancel) return "download: cancelled";
+    if (result != "OK") return dlFailAr("تعذر تحميل الملف — تحقق من الاتصال واضغط إعادة المحاولة", result);
+    return result;
+}
+
+static std::string downloadFile(const std::string& url, long long size, const std::string& path,
+                               bool rangeOk) {
+    cleanOldDownloads(path);
+    std::string sidecar = path + ".done";
+    long long CH = size > 8LL * 1024 * 1024 ? 4LL * 1024 * 1024 : 2LL * 1024 * 1024;
+    int totalChunks = (int)((size + CH - 1) / CH);
+    std::vector<char> doneChunk((size_t)totalChunks, 0);
+    long long doneBytes = 0;
+    {
+        FILE* sf = fopen(sidecar.c_str(), "rb");
+        if (sf) {
+            char line[64];
+            while (fgets(line, sizeof(line), sf)) {
+                int idx = atoi(line);
+                if (idx >= 0 && idx < totalChunks && !doneChunk[idx]) {
+                    doneChunk[idx] = 1;
+                    doneBytes += std::min<long long>(CH, size - (long long)idx * CH);
+                }
+            }
+            fclose(sf);
+        }
+    }
+    struct stat st;
+    bool haveFile = stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    if (!haveFile || doneBytes == 0) {
+        for (size_t i = 0; i < doneChunk.size(); i++) doneChunk[i] = 0;
+        doneBytes = 0;
+        remove(sidecar.c_str());
+        int fd0 = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (fd0 < 0) return dlFailAr("تعذر إنشاء ملف التحميل على الجهاز", "download: cannot create file");
+        close(fd0);
+    }
+    if (size > 0 && doneBytes >= size) {
+        remove(sidecar.c_str());
+        gProgDone = (unsigned long long)size;
+        gProgTotal = (unsigned long long)size;
+        return "OK";
+    }
+
+    gDlPause = false;
+    gDlCancel = false;
+    gPaused = false;
+    gProgTotal = (unsigned long long)size;
+    gProgDone = (unsigned long long)doneBytes;
+    gStage = 2;
+
+    if (!rangeOk) {
+        // الخادم لا يدعم Range: تحميل من البداية بمسار واحد
+        int fd0 = open(path.c_str(), O_WRONLY | O_TRUNC);
+        if (fd0 >= 0) close(fd0);
+        remove(sidecar.c_str());
+        for (size_t i = 0; i < doneChunk.size(); i++) doneChunk[i] = 0;
+        doneBytes = 0;
+        gProgDone = 0;
+        std::string r = downloadSingle(url, size, path, 0);
+        if (r != "OK") return r;
+    } else {
+        std::deque<DlPart> parts;
+        for (int i = 0; i < totalChunks; i++) {
+            if (doneChunk[i]) continue;
+            long long s0 = (long long)i * CH;
+            long long e0 = std::min<long long>(size, s0 + CH) - 1;
+            parts.push_back({s0, e0, s0});
+        }
+        int workers = 1;
+        long long remain = size - doneBytes;
+        if (remain > 8LL * 1024 * 1024 && parts.size() >= 4) workers = 4;
+        else if (remain > 2LL * 1024 * 1024 && parts.size() >= 2) workers = 2;
+        std::mutex partsLock, errLock, sideLock;
+        std::atomic<bool> stop(false);
+        std::string failAr;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < workers; i++) {
+            threads.emplace_back([&]() {
+                int tmpl = makeHttpTemplate();
+                if (tmpl < 0) {
+                    std::lock_guard<std::mutex> lk(errLock);
+                    if (failAr.empty()) failAr = "تعذر تهيئة الاتصال بالشبكة";
+                    stop = true;
+                    return;
+                }
+                int wfd = open(path.c_str(), O_WRONLY | O_CREAT, 0777);
+                if (wfd < 0) {
+                    std::lock_guard<std::mutex> lk(errLock);
+                    if (failAr.empty()) failAr = "تعذر فتح ملف التحميل";
+                    stop = true;
+                    return;
+                }
+                const size_t BUF = 256 * 1024;
+                unsigned char* buf = (unsigned char*)malloc(BUF);
+                if (!buf) {
+                    close(wfd);
+                    std::lock_guard<std::mutex> lk(errLock);
+                    if (failAr.empty()) failAr = "الذاكرة غير كافية";
+                    stop = true;
+                    return;
+                }
+                while (!stop && !gDlCancel) {
+                    DlPart part;
+                    int idx = -1;
+                    {
+                        std::lock_guard<std::mutex> lk(partsLock);
+                        if (parts.empty()) break;
+                        part = parts.front();
+                        parts.pop_front();
+                        idx = (int)(part.start / CH);
+                    }
+                    int fails = 0;
+                    while (part.pos <= part.end && !stop && !gDlCancel) {
+                        if (gDlPause) { usleep(150000); continue; }
+                        long long want = std::min<long long>((long long)BUF, part.end - part.pos + 1);
+                        size_t got = 0;
+                        std::string err;
+                        int code = httpRangeFetch(tmpl, url, part.pos, want, buf, got, &err);
+                        if (code == 206 || (code == 200 && part.pos == 0)) {
+                            if (got == 0) {
+                                if (++fails >= 12) {
+                                    std::lock_guard<std::mutex> lk(errLock);
+                                    if (failAr.empty()) failAr = "تعذر استكمال تحميل الملف — تحقق من الاتصال";
+                                    stop = true;
+                                    break;
+                                }
+                                sleep(1);
+                                continue;
+                            }
+                            if (code == 200 && part.pos != 0) {
+                                std::lock_guard<std::mutex> lk(errLock);
+                                if (failAr.empty()) failAr = "الخادم لا يدعم تجزئة التحميل — أعد المحاولة";
+                                stop = true;
+                                break;
+                            }
+                            lseek(wfd, part.pos, SEEK_SET);
+                            size_t w = 0;
+                            bool werr = false;
+                            while (w < got) {
+                                ssize_t n = write(wfd, buf + w, got - w);
+                                if (n <= 0) { werr = true; break; }
+                                w += (size_t)n;
+                            }
+                            if (werr) {
+                                std::lock_guard<std::mutex> lk(errLock);
+                                if (failAr.empty()) failAr = "تعذر الكتابة على القرص — تأكد من توفر مساحة";
+                                stop = true;
+                                break;
+                            }
+                            part.pos += (long long)got;
+                            gProgDone += (unsigned long long)got;
+                            fails = 0;
+                        } else {
+                            if (code == 401 || code == 403 || code == 404 || code == 410) {
+                                std::lock_guard<std::mutex> lk(errLock);
+                                if (failAr.empty()) failAr = httpErrorAr(code);
+                                stop = true;
+                                break;
+                            }
+                            if (++fails >= 12) {
+                                std::lock_guard<std::mutex> lk(errLock);
+                                if (failAr.empty()) failAr = "فشل تحميل الملف بعد عدة محاولات — اضغط إعادة المحاولة";
+                                stop = true;
+                                break;
+                            }
+                            usleep(500000);
+                        }
+                    }
+                    if (part.pos > part.end && idx >= 0) {
+                        // حفظ الجزء المكتمل لاستكماله بعد أي انقطاع أو إعادة تشغيل
+                        std::lock_guard<std::mutex> lk(sideLock);
+                        FILE* sf = fopen(sidecar.c_str(), "ab");
+                        if (sf) { fprintf(sf, "%d\n", idx); fclose(sf); }
+                    }
+                }
+                free(buf);
+                close(wfd);
+                if (pDelTemplate) pDelTemplate(tmpl);
+            });
+        }
+        for (auto& t : threads) t.join();
+        if (gDlCancel) return "download: cancelled";
+        if (!failAr.empty()) return dlFailAr(failAr, "download: failed");
+    }
+
+    if (stat(path.c_str(), &st) != 0 || (long long)st.st_size != size)
+        return dlFailAr("حجم الملف غير مطابق بعد التحميل — اضغط إعادة المحاولة", "download: size mismatch");
+    remove(sidecar.c_str());
+    gProgDone = (unsigned long long)size;
     return "OK";
 }
 
@@ -493,29 +1214,33 @@ struct OrbisBgftDownloadParamEx {
     unsigned int slot;
 };
 
-// يحمل الملف ثم يسجّل تثبيته من ذاكرة الجهاز
-static std::string install(const std::string& url, long long size) {
+// يحمل الملف ثم يسجّل تثبيته من ذاكرة الجهاز (BGFT الرسمي)
+static std::string install(const std::string& url, long long size, bool rangeOk) {
+    gAlreadyInstalled = false;
+    setError("");
+    gStage = 3;
     static unsigned char h[4096];
-    if (!readPkgHeader(url, h)) return "install: cannot read PKG header";
-    if (memcmp(h, "\x7f" "CNT", 4) != 0) return "install: not a PKG file";
-    // إذا السيرفر ما أرسل الحجم ناخذه من ترويسة PKG
-    if (size <= 0)
-        size = ((long long)be32(h + 0x430) << 32) | be32(h + 0x434);
-    if (size <= 0) return "install: unknown size";
+    if (!readPkgHeader(url, h)) return dlFailAr("تعذر قراءة ترويسة الملف — تحقق من الرابط", "install: cannot read PKG header");
+    if (memcmp(h, "\x7f" "CNT", 4) != 0) return dlFailAr("الملف ليس ملف PKG صالحاً", "install: not a PKG file");
+    if (size <= 0) size = ((long long)be32(h + 0x430) << 32) | be32(h + 0x434);
+    if (size <= 0) return dlFailAr("تعذر تحديد حجم الملف", "install: unknown size");
+    gProgTotal = (unsigned long long)size;
     std::string name = pkgTitle(url, h);
     if (!name.empty()) setName(name);
     loadIcon(url, h);
     int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
-    if (type != 0x1A) return "install: only apps and games (GD) for now";
+    if (type != 0x1A) return dlFailAr("نوع الملف غير مدعوم — التطبيقات والألعاب (GD) فقط", "install: only apps and games (GD) for now");
     static char contentId[37], title[37];
     memcpy(contentId, h + 0x40, 36);
+    contentId[36] = 0;
     memcpy(title, contentId, 36);
+    title[36] = 0;
     char digest[65];
     for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
 
     std::string safeUrl;
     for (char c : url) {
-        if (c == '"' || c == '\\') return "install: bad characters in link";
+        if (c == '"' || c == '\\') return dlFailAr("الرابط يحتوي رموزاً غير صالحة", "install: bad characters in link");
         safeUrl += c;
     }
     {
@@ -527,13 +1252,13 @@ static std::string install(const std::string& url, long long size) {
                    ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
 
-    if (!jailbreak()) return "install: GoldHEN jailbreak failed";
+    if (!jailbreak()) return dlFailAr("تعذر فتح الصلاحيات — تأكد من تفعيل GoldHEN", "install: GoldHEN jailbreak failed");
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
-    if (util <= 0) return hexError("load AppInstUtil", util);
+    if (util <= 0) return dlFailAr("خدمة تثبيت التطبيقات في النظام غير متاحة", hexError("load AppInstUtil", util));
     int bgft = loadInternal(0x8000002A, "libSceBgft");
-    if (bgft <= 0) return hexError("load Bgft", bgft);
+    if (bgft <= 0) return dlFailAr("خدمة التثبيت في الخلفية (BGFT) غير متاحة", hexError("load Bgft", bgft));
     int users = loadModule("libSceUserService.sprx");
-    if (users <= 0) return hexError("load UserService", users);
+    if (users <= 0) return dlFailAr("تعذر تحميل خدمة المستخدم", hexError("load UserService", users));
 
     int (*appInit)() = nullptr;
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
@@ -551,18 +1276,19 @@ static std::string install(const std::string& url, long long size) {
         !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) ||
         !symbol(users, "sceUserServiceInitialize", userInit) ||
         !symbol(users, "sceUserServiceGetForegroundUser", getUser))
-        return "install: missing system function";
+        return dlFailAr("دوال النظام المطلوبة غير متاحة — تأكد من تحديث GoldHEN", "install: missing system function");
 
     static bool ready = false;
+    static OrbisBgftInitParams init;
     if (!ready) {
         int ret = appInit();
-        if (ret) return hexError("AppInstUtil init", ret);
-        static OrbisBgftInitParams init;
+        if (ret) return dlFailAr("فشل تهيئة خدمة التثبيت في النظام", hexError("AppInstUtil init", ret));
         memset(&init, 0, sizeof(init));
         init.heapSize = 1024 * 1024;
         init.heap = static_cast<decltype(init.heap)>(calloc(1, 1024 * 1024));
+        if (!init.heap) return dlFailAr("الذاكرة غير كافية لخدمة التثبيت", "install: heap");
         ret = bgftInit(&init);
-        if (ret) return hexError("Bgft init", ret);
+        if (ret) return dlFailAr("فشل تهيئة خدمة BGFT", hexError("Bgft init", ret));
         userInit(nullptr);   // قد يكون مهيأ من قبل
         ready = true;
     }
@@ -578,7 +1304,7 @@ static std::string install(const std::string& url, long long size) {
         user = gUser;
         ret = 0;
     }
-    if (ret) return hexError("get user", ret);
+    if (ret) return dlFailAr("تعذر تحديد المستخدم الحالي على PS4", hexError("get user", ret));
 
     OrbisBgftDownloadParamEx ex;
     memset(&ex, 0, sizeof(ex));
@@ -600,16 +1326,16 @@ static std::string install(const std::string& url, long long size) {
     params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
     params.packageType = "PS4GD";
     params.packageSubType = "";
-    params.packageSize = size;
+    params.packageSize = (unsigned long)size;
 
-    // أولاً: تحميل واحد في خلفية النظام. إذا فشل التسجيل نحمل الملف ثم نثبته
+    // أولاً: تحميل واحد في خلفية النظام (BGFT). إذا فشل التسجيل نحمل الملف ثم نثبته
+    gMode = (url.find("/f/") != std::string::npos) ? 2 : 1;
+    gStage = 3;
     int task = -1;
-    // الرفع من الصفحة: نظام PS4 يسحب من التطبيق ببطء، فنحفظ الملف أولاً ثم نثبته
-    const std::string own = "http://" + localIp() + ":" + std::to_string(PORT) + "/f/";
-    const bool relayed = url.compare(0, own.size(), own) == 0;
-    ret = !relayed && regUrl ? regUrl(&params, &task) : -1;
+    ret = regUrl ? regUrl(&params, &task) : -1;
     // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
-    if (!relayed && ret && (unsigned)ret != 0x80990088u && regDebug) {
+    if (ret && (unsigned)ret != 0x80990088u && regDebug) {
+        notify(hexError("direct register", ret).c_str());
         task = -1;
         ret = regDebug(&params, &task);
         if (ret && (unsigned)ret != 0x80990088u) {
@@ -620,19 +1346,36 @@ static std::string install(const std::string& url, long long size) {
         }
     }
     if (ret && (unsigned)ret != 0x80990088u) {
-        if (!relayed) notify(hexError("url register", ret).c_str());
+        notify(hexError("url register", ret).c_str());
         static std::string file;
         file = std::string("/user/data/xkps_") + contentId + ".pkg";
-        std::string got = downloadFile(url, size, file);
+        gMode = 3;
+        gStage = 2;
+        std::string got = downloadFile(url, size, file, rangeOk);
         if (got != "OK") return got;
         params.contentUrl = file.c_str();
         task = -1;
         ret = reg(&ex, &task);
     }
-    if ((unsigned)ret == 0x80990088u) return "install: already installed";
-    if (ret) return hexError("register", ret);
+    if ((unsigned)ret == 0x80990088u) {
+        gAlreadyInstalled = true;
+        gStage = 5;
+        gState = 3;
+        gProgDone = (unsigned long long)size;
+        setError("");
+        return "installed already";
+    }
+    if (ret) {
+        char m[128];
+        snprintf(m, sizeof(m), "فشل تسجيل التثبيت في النظام (0x%08X)", (unsigned)ret);
+        return dlFailAr(m, hexError("register", ret));
+    }
     ret = start(task);
-    if (ret) return hexError("start", ret);
+    if (ret) {
+        char m[128];
+        snprintf(m, sizeof(m), "فشل بدء التثبيت في النظام (0x%08X)", (unsigned)ret);
+        return dlFailAr(m, hexError("start", ret));
+    }
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
     auto pick = [bgft](const char* a, const char* b, int (*&fn)(int)) {
@@ -643,6 +1386,7 @@ static std::string install(const std::string& url, long long size) {
     pick("sceBgftServiceDownloadStopTask", "sceBgftServiceIntDownloadStopTask", gStop);
     pick("sceBgftServiceDownloadUnregisterTask", "sceBgftServiceIntDownloadUnregisterTask", gRemove);
     gTask = task;
+    gStage = 4;
     return "install started - check Notifications";
 }
 
@@ -677,58 +1421,44 @@ static unsigned int padButtons() {
     return b;
 }
 
-static void checker() {
-    size_t done = 0;
-    for (;;) {
-        std::string url;
-        {
-            std::lock_guard<std::mutex> lock(queueLock);
-            if (done < queue.size()) url = queue[done];
-        }
-        if (url.empty()) { usleep(200000); continue; }
-        long long size = 0;
-        std::string file = url.substr(0, url.find('?'));
-        setName(decode(file.substr(file.rfind('/') + 1)));
-        gTask = -1;
-        setIcon(std::vector<unsigned char>());
-        gState = 1;
-        size_t mark = url.find(":" + std::to_string(PORT) + "/f/");
-        gRelayNow = mark == std::string::npos ? 0 : atoi(url.c_str() + url.find("/f/", mark) + 3);
-        std::string result = checkLink(url, size);
-        notify(result.c_str());
-        if (result.compare(0, 3, "OK ") == 0) {
-            std::string answer = install(url, size);
-            notify(answer.c_str());
-            if (gTask >= 0) gState = 2;
-            else { setName(answer); gState = 4; }
-        } else { setName(result); gState = 4; }
-        done++;
-        gDone = done;
-    }
-}
-
-// ===== تثبيت مباشر من الموبايل (بدون حفظ الملف على PS4) =====
-// PS4 يطلب جزء من الملف، والصفحة على الموبايل ترسله، فيمر مباشرة إلى التثبيت
-static const long long CHUNK = 4 * 1024 * 1024;
+// ===== ريلاي الهاتف → PS4 (رفع مباشر بدون تخزين) =====
+static const long long CHUNK = 2 * 1024 * 1024;
 struct Job {
     long long off, len;
     int seq;
     time_t taken;
     bool done;
     std::vector<char> data;
-    bool urgent;   // PS4 ينتظره الآن
 };
 static std::mutex relayLock;
+static std::condition_variable relayCv;
 static std::deque<std::shared_ptr<Job>> jobs;
 static int relayId = 0, jobSeq = 0;
 static long long relaySize = 0;
-// عدادات التشخيص: عدد طلبات PS4، حجم آخر طلب، ما وصل من الموبايل، ما أُرسل للنظام
-static std::atomic<long long> gReq(0), gReqKb(0), gRx(0), gTx(0);
-// ms: انتظار PS4 للموبايل، والإرسال من PS4 إلى النظام
-static std::atomic<long long> gWaitMs(0), gSendMs(0);
-static long long nowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+static std::string relayName;
+static std::atomic<bool> relayActive(false);
+static std::atomic<bool> relayPaused(false);
+static std::atomic<bool> relayStalled(false);
+static std::atomic<unsigned long long> relayRecv(0), relaySent(0);
+
+static unsigned int crc32buf(const unsigned char* p, size_t n) {
+    static unsigned int table[256];
+    static bool inited = false;
+    static std::mutex m;
+    if (!inited) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!inited) {
+            for (unsigned int i = 0; i < 256; i++) {
+                unsigned int c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                table[i] = c;
+            }
+            inited = true;
+        }
+    }
+    unsigned int c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
 }
 
 static bool sendAll(int c, const char* p, size_t n) {
@@ -736,16 +1466,20 @@ static bool sendAll(int c, const char* p, size_t n) {
         int w = send(c, p, n, 0);
         if (w <= 0) return false;
         p += w;
-        n -= w;
+        n -= (size_t)w;
     }
     return true;
 }
 
-static void reply(int c, const char* status, const std::string& body) {
-    std::string out = std::string("HTTP/1.1 ") + status +
-        "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
-        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+static void replyFull(int c, const char* status, const char* type, const std::string& body) {
+    std::string out = std::string("HTTP/1.1 ") + status + "\r\nContent-Type: " + type +
+        "\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body;
     sendAll(c, out.data(), out.size());
+}
+
+static void reply(int c, const char* status, const std::string& body) {
+    replyFull(c, status, "text/plain; charset=utf-8", body);
 }
 
 static long long number(const std::string& req, const char* key) {
@@ -753,24 +1487,480 @@ static long long number(const std::string& req, const char* key) {
     return a == std::string::npos ? -1 : strtoll(req.c_str() + a + strlen(key), nullptr, 10);
 }
 
-// ذاكرة مؤقتة لآخر الأجزاء: طلبات PS4 الصغيرة أو المتوازية تأخذ منها مباشرة
-static const size_t CACHE = 10;
-static std::shared_ptr<Job> getJob(long long off) {   // relayLock مقفول
-    for (size_t i = 0; i < jobs.size(); i++)
-        if (jobs[i]->off == off) {
-            std::shared_ptr<Job> j = jobs[i];
-            jobs.erase(jobs.begin() + i);
-            jobs.push_back(j);
-            return j;
+static void saveState();
+static std::string statusJson();
+static bool taskPause();
+static bool taskResume();
+static void apiCancel();
+
+static void writeStateNow() {
+    std::string url;
+    { std::lock_guard<std::mutex> lk(taskLock); url = gTaskUrl; }
+    std::string name = getName();
+    long long sz = 0;
+    bool range = true;
+    { std::lock_guard<std::mutex> lk(taskLock); sz = gTaskSize; range = gTaskRange; }
+    int rid = 0;
+    long long rsize = 0;
+    std::string rname;
+    { std::lock_guard<std::mutex> lk(relayLock); rid = relayId; rsize = relaySize; rname = relayName; }
+    std::string out = "{\"url\":\"" + jsonEscape(url) + "\",\"name\":\"" + jsonEscape(name) +
+        "\",\"size\":" + std::to_string(sz) + ",\"range\":" + std::string(range ? "true" : "false") +
+        ",\"state\":" + std::to_string((int)gState) + ",\"stage\":" + std::to_string((int)gStage) +
+        ",\"mode\":" + std::to_string((int)gMode) + ",\"done\":" + std::to_string(gProgDone.load()) +
+        ",\"total\":" + std::to_string(gProgTotal.load()) +
+        ",\"relayId\":" + std::to_string(rid) + ",\"relaySize\":" + std::to_string(rsize) +
+        ",\"relayName\":\"" + jsonEscape(rname) + "\"}";
+    std::string tmp = "/user/data/xkps_state.tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    rename(tmp.c_str(), "/user/data/xkps_state.json");
+}
+static std::mutex stateWriteLock;
+static void saveState() {
+    std::lock_guard<std::mutex> lk(stateWriteLock);
+    writeStateNow();
+}
+
+static std::string jsonFindString(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\":\"";
+    size_t a = js.find(k);
+    if (a == std::string::npos) return "";
+    a += k.size();
+    std::string out;
+    for (size_t i = a; i < js.size(); i++) {
+        char c = js[i];
+        if (c == '\\' && i + 1 < js.size()) {
+            i++;
+            char e = js[i];
+            out += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+        } else if (c == '"') break;
+        else out += c;
+    }
+    return out;
+}
+static long long jsonFindNum(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\":";
+    size_t a = js.find(k);
+    if (a == std::string::npos) return -1;
+    return atoll(js.c_str() + a + k.size());
+}
+
+static void loadState() {
+    FILE* f = fopen("/user/data/xkps_state.json", "rb");
+    if (!f) return;
+    std::string js;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        js.append(buf, n);
+        if (js.size() > 65536) break;
+    }
+    fclose(f);
+    if (js.empty()) return;
+    int state = (int)jsonFindNum(js, "state");
+    std::string url = jsonFindString(js, "url");
+    std::string name = jsonFindString(js, "name");
+    long long sz = jsonFindNum(js, "size");
+    bool range = js.find("\"range\":true") != std::string::npos;
+    if (!name.empty()) setName(name);
+    {
+        std::lock_guard<std::mutex> lk(taskLock);
+        gTaskUrl = url;
+        gTaskSize = sz > 0 ? sz : 0;
+        gTaskRange = range;
+    }
+    if (state == 1 || state == 2) {
+        if (!url.empty() && url.find("/f/") == std::string::npos) {
+            std::lock_guard<std::mutex> lk(queueLock);
+            queue.push_back(url);   // استكمال المهمة السابقة تلقائياً
+        } else {
+            setError("كانت هناك مهمة سابقة لم تكتمل — أعد إرسالها");
         }
-    // نحذف أقدم جزء مكتمل فقط، ولا نرمي جزءاً ما زال يُرفع
-    for (size_t i = 0; jobs.size() >= CACHE && i < jobs.size();)
-        if (jobs[i]->done) jobs.erase(jobs.begin() + i);
-        else i++;
-    long long len = relaySize - off < CHUNK ? relaySize - off : CHUNK;
-    std::shared_ptr<Job> j(new Job{off, len, ++jobSeq, 0, false, {}});
+    } else if (state == 3) {
+        gState = 3;
+        gStage = 5;
+        gProgDone = (unsigned long long)std::max<long long>(0, jsonFindNum(js, "total"));
+        gProgTotal = (unsigned long long)gProgDone.load();
+    } else if (state == 4) {
+        gState = 4;
+        gStage = 6;
+        setError("آخر مهمة فشلت — يمكنك إعادة المحاولة");
+    }
+}
+
+static void resetTaskProgress() {
+    gProgDone = 0;
+    gProgTotal = 0;
+    gSpeedBps = 0;
+    gPaused = false;
+    gDlPause = false;
+    gDlCancel = false;
+    gAlreadyInstalled = false;
+}
+
+static void checker() {
+    for (;;) {
+        std::string url;
+        {
+            std::lock_guard<std::mutex> lock(queueLock);
+            if (!queue.empty()) { url = queue.front(); queue.pop_front(); }
+        }
+        if (url.empty()) { usleep(200000); continue; }
+        url = trimStr(url);
+        int myGen = gCancelGen;
+        {
+            std::lock_guard<std::mutex> lk(taskLock);
+            gTaskUrl = url;
+            gTaskSize = 0;
+            gTaskRange = true;
+        }
+        gTask = -1;
+        gMode = 0;
+        resetTaskProgress();
+        setError("");
+        setLink(url);
+        setIcon(std::vector<unsigned char>());
+        gStage = 1;
+        gState = 1;
+        saveState();
+        std::string guess = fileNameFromUrl(url);
+        setName(guess);
+        size_t mark = url.find(":" + std::to_string(PORT) + "/f/");
+        gRelayNow = mark == std::string::npos ? 0 : atoi(url.c_str() + url.find("/f/", mark) + 3);
+        {
+            std::lock_guard<std::mutex> lk(relayLock);
+            if (relaySize > 0 && gRelayNow == relayId) {
+                relayRecv = 0;
+                relaySent = 0;
+            }
+        }
+
+        LinkCheck info;
+        bool ok = checkLink(url, info);
+        if (ok) {
+            url = info.url;
+            setLink(url);
+            if (!info.fileName.empty()) setName(info.fileName);
+            {
+                std::lock_guard<std::mutex> lk(taskLock);
+                gTaskUrl = url;
+                gTaskSize = info.size;
+                gTaskRange = info.rangeOk;
+            }
+            gProgTotal = (unsigned long long)info.size;
+            std::string note = "OK " + info.fileName.substr(0, 80) + " - " +
+                               std::to_string(info.size / 1048576) + " MB";
+            notify(note.c_str());
+            std::string answer = install(url, info.size, info.rangeOk);
+            notify(answer.c_str());
+            if (gCancelGen != myGen) { gDone++; continue; }
+            if (gAlreadyInstalled) {
+                gState = 3;
+                gStage = 5;
+                setError("");
+                saveState();
+            } else if (gTask >= 0) {
+                gState = 2;
+                gStage = 4;
+                saveState();
+            } else {
+                bool cancelled = answer.find("cancelled") != std::string::npos;
+                if (cancelled) {
+                    gState = 0;
+                    gStage = 0;
+                    setError("تم إلغاء التحميل");
+                    setName("");
+                } else {
+                    if (getError().empty()) setError("فشل التثبيت — اضغط إعادة المحاولة");
+                    setName(getError());
+                    gState = 4;
+                    gStage = 6;
+                }
+                saveState();
+            }
+        } else {
+            if (gCancelGen != myGen) { gDone++; continue; }
+            setError(info.error);
+            setName(info.error);
+            notify("link check failed");
+            gState = 4;
+            gStage = 6;
+            saveState();
+        }
+        gDone++;
+    }
+}
+
+// ===== مراقب السرعة وتقدّم BGFT =====
+static void monitor() {
+    unsigned long long last = 0;
+    unsigned long long lastMs = nowMs();
+    int lastTask = -2;
+    int tick = 0;
+    for (;;) {
+        usleep(500000);
+        int task = gTask;
+        int state = gState;
+        if (task != lastTask) {
+            lastTask = task;
+            last = gProgDone.load();
+            lastMs = nowMs();
+        }
+        bool pausedNow = gPaused || gDlPause || relayPaused;
+        if (task >= 0 && state == 2 && gProgress && !pausedNow) {
+            BgftProgress p;
+            memset(&p, 0, sizeof(p));
+            if (gProgress(task, &p) == 0) {
+                unsigned long long cur = p.lengthTotal ? p.transferredTotal : p.transferred;
+                unsigned long long len = p.lengthTotal ? p.lengthTotal : p.length;
+                if (cur > gProgDone) gProgDone = cur;
+                if (len > 0) gProgTotal = len;
+                if (p.errorResult) {
+                    char m[128];
+                    snprintf(m, sizeof(m), "فشل التحميل في النظام (0x%08X)", (unsigned)p.errorResult);
+                    setError(m);
+                    gStage = 6;
+                    gState = 4;
+                    saveState();
+                } else if (len > 0 && cur >= len) {
+                    if (gState != 3) {
+                        gState = 3;
+                        gStage = 5;
+                        setError("");
+                        notify("download complete");
+                        saveState();
+                    }
+                } else if (gStage >= 3 && (p.preparingPercent > 0 || p.localCopyPercent > 0)) {
+                    gStage = 4;   // مرحلة التثبيت/النسخ المحلي
+                }
+            }
+        }
+        unsigned long long now = nowMs();
+        unsigned long long cur = gProgDone;
+        if (pausedNow || now <= lastMs) {
+            gSpeedBps = 0;
+        } else if (cur >= last) {
+            double dt = (double)(now - lastMs) / 1000.0;
+            double bps = dt > 0 ? (double)(cur - last) / dt : 0;
+            if (bps < 0) bps = 0;
+            gSpeedBps = (unsigned long long)bps;
+        } else {
+            gSpeedBps = 0;
+        }
+        last = cur;
+        lastMs = now;
+        if (++tick % 10 == 0 && (state == 1 || state == 2)) saveState();
+    }
+}
+
+static bool taskPause() {
+    bool ok = false;
+    int task = gTask;
+    if (task >= 0 && gPause && gPause(task) == 0) ok = true;
+    if (gMode == 3) { gDlPause = true; ok = true; }
+    if (relayActive) relayPaused = true;
+    if (ok) gPaused = true;
+    return ok;
+}
+static bool taskResume() {
+    bool ok = false;
+    int task = gTask;
+    if (task >= 0 && gResume && gResume(task) == 0) ok = true;
+    if (gMode == 3) { gDlPause = false; ok = true; }
+    if (relayActive) relayPaused = false;
+    if (ok) gPaused = false;
+    return ok;
+}
+static void apiCancel() {
+    gCancelGen++;
+    int task = gTask;
+    if (task >= 0) {
+        if (gStop) gStop(task);
+        if (gRemove) gRemove(task);
+    }
+    if (gMode == 3) { gDlCancel = true; gDlPause = false; }
+    {
+        std::lock_guard<std::mutex> lk(queueLock);
+        queue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(relayLock);
+        jobs.clear();
+        relayId = 0;
+        relaySize = 0;
+        relayName.clear();
+    }
+    relayRecv = 0;
+    relaySent = 0;
+    relayActive = false;
+    relayPaused = false;
+    relayStalled = false;
+    gRelayNow = 0;
+    gTask = -1;
+    gState = 0;
+    gStage = 0;
+    gPaused = false;
+    gProgDone = 0;
+    gProgTotal = 0;
+    gSpeedBps = 0;
+    setName("");
+    setError("تم الإلغاء");
+    saveState();
+}
+
+static std::string apiRetry() {
+    std::string url;
+    long long size = 0;
+    bool range = true;
+    {
+        std::lock_guard<std::mutex> lk(taskLock);
+        url = gTaskUrl;
+        size = gTaskSize;
+        range = gTaskRange;
+    }
+    (void)size; (void)range;
+    if (relayActive && url.find("/f/") != std::string::npos) {
+        relayStalled = false;
+        relayPaused = false;
+        setError("");
+        if (gState == 4 || gState == 0) {
+            {
+                std::lock_guard<std::mutex> lk(queueLock);
+                queue.push_back(url);
+            }
+            gState = 0;
+            gStage = 0;
+            saveState();
+        }
+        return "تمت إعادة المحاولة";
+    }
+    if (gState == 2) {
+        if (gPaused) { taskResume(); return "تم استئناف المهمة"; }
+        return "المهمة لا تزال قيد التنفيذ";
+    }
+    if (gState == 1) return "جارٍ فحص الرابط";
+    if (gState == 3) return "المهمة مكتملة";
+    if (url.empty()) return "لا توجد مهمة لإعادة المحاولة";
+    {
+        std::lock_guard<std::mutex> lk(queueLock);
+        queue.push_back(url);
+    }
+    gState = 0;
+    gStage = 0;
+    setError("");
+    saveState();
+    return "تمت إعادة المحاولة";
+}
+
+static std::pair<bool, std::string> enqueueLink(const std::string& raw) {
+    std::string url = normalizeLink(raw);
+    if (url.empty()) return {false, "الرجاء إدخال رابط صالح (HTTP/HTTPS أو AkiraBox)"};
+    {
+        std::lock_guard<std::mutex> lk(queueLock);
+        if (queue.size() >= 100) return {false, "قائمة الانتظار ممتلئة — انتظر انتهاء المهام"};
+        queue.push_back(url);
+    }
+    if (gState == 4) {
+        gState = 0;
+        gStage = 0;
+        setError("");
+    }
+    saveState();
+    return {true, "تمت إضافة الرابط إلى قائمة التثبيت"};
+}
+
+static const char* stageKey(int si) {
+    switch (si) {
+        case 1: return "check";
+        case 2: return "download";
+        case 3: return "register";
+        case 4: return "install";
+        case 5: return "done";
+        case 6: return "fail";
+        default: return "idle";
+    }
+}
+static const char* stageAr(int si) {
+    switch (si) {
+        case 1: return "فحص الرابط";
+        case 2: return "جارٍ التحميل";
+        case 3: return "تسجيل التثبيت";
+        case 4: return "جارٍ التثبيت على PS4";
+        case 5: return "اكتمل";
+        case 6: return "فشل";
+        default: return "جاهز";
+    }
+}
+
+static std::string statusJson() {
+    int state = gState;
+    int stage = gStage;
+    bool pausedNow = (gPaused || gDlPause || relayPaused) && state == 2;
+    std::string name = getName();
+    std::string err = getError();
+    std::string link = getLink();
+    unsigned long long done = gProgDone;
+    unsigned long long total = gProgTotal;
+    unsigned long long spd = pausedNow ? 0 : gSpeedBps.load();
+    double pct = total > 0 ? (double)done * 100.0 / (double)total : (state == 3 ? 100.0 : 0.0);
+    if (pct > 100.0) pct = 100.0;
+    if (pct < 0) pct = 0;
+    long long eta = -1;
+    if (spd > 0 && total > done) eta = (long long)((total - done) / spd);
+    char pctBuf[32];
+    snprintf(pctBuf, sizeof(pctBuf), "%.1f", pct);
+    int rid = 0;
+    long long rsize = 0;
+    std::string rname;
+    { std::lock_guard<std::mutex> lk(relayLock); rid = relayId; rsize = relaySize; rname = relayName; }
+    bool active = relayActive && rid > 0;
+    bool complete = active && gRelayNow == rid && gState == 3;
+    std::string out = "{";
+    out += "\"state\":" + std::to_string(state);
+    out += ",\"stage\":" + std::to_string(stage);
+    out += ",\"stageKey\":\"" + std::string(pausedNow ? "paused" : stageKey(stage)) + "\"";
+    out += ",\"stageAr\":\"" + std::string(pausedNow ? "متوقف مؤقتاً" : stageAr(stage)) + "\"";
+    out += ",\"name\":\"" + jsonEscape(name) + "\"";
+    out += ",\"error\":\"" + jsonEscape(err) + "\"";
+    out += ",\"link\":\"" + jsonEscape(link) + "\"";
+    out += ",\"done\":" + std::to_string(done);
+    out += ",\"total\":" + std::to_string(total);
+    out += ",\"pct\":" + std::string(pctBuf);
+    out += ",\"speed\":" + std::to_string(spd);
+    out += ",\"eta\":" + std::to_string(eta);
+    out += ",\"paused\":" + std::string(pausedNow ? "true" : "false");
+    out += ",\"mode\":" + std::to_string((int)gMode);
+    out += ",\"relay\":{\"active\":" + std::string(active ? "true" : "false") +
+           ",\"id\":" + std::to_string(rid) +
+           ",\"size\":" + std::to_string(rsize) +
+           ",\"name\":\"" + jsonEscape(rname) + "\"" +
+           ",\"received\":" + std::to_string(relayRecv.load()) +
+           ",\"sent\":" + std::to_string(relaySent.load()) +
+           ",\"stalled\":" + std::string(relayStalled ? "true" : "false") +
+           ",\"paused\":" + std::string(relayPaused ? "true" : "false") +
+           ",\"complete\":" + std::string(complete ? "true" : "false") + "}";
+    out += "}";
+    return out;
+}
+
+// ===== خادم الهاتف =====
+static std::shared_ptr<Job> addJob(long long off, long long len) {
+    std::shared_ptr<Job> j(new Job{off, len, 0, 0, false, {}});
+    std::lock_guard<std::mutex> lock(relayLock);
+    j->seq = ++jobSeq;
     jobs.push_back(j);
+    relayCv.notify_all();
     return j;
+}
+
+static void dropJob(const std::shared_ptr<Job>& j) {
+    std::vector<char>().swap(j->data);   // تحرير الذاكرة فوراً
+    std::lock_guard<std::mutex> lock(relayLock);
+    for (size_t i = 0; i < jobs.size(); i++)
+        if (jobs[i] == j) { jobs.erase(jobs.begin() + i); break; }
 }
 
 // طلبات نظام PS4 على الملف (Range)
@@ -778,7 +1968,10 @@ static void serveFile(int c, const std::string& req) {
     bool head = req.compare(0, 4, "HEAD") == 0;
     int id = atoi(req.c_str() + (head ? 8 : 7));       // بعد "/f/"
     long long total;
-    { std::lock_guard<std::mutex> lock(relayLock); total = id == relayId ? relaySize : 0; }
+    {
+        std::lock_guard<std::mutex> lock(relayLock);
+        total = id == relayId ? relaySize : 0;
+    }
     if (total <= 0) { reply(c, "404 Not Found", ""); return; }
     long long from = 0, to = total - 1;
     size_t r = req.find("Range: bytes=");
@@ -787,10 +1980,14 @@ static void serveFile(int c, const std::string& req) {
     if (partial) {
         char* e = nullptr;
         from = strtoll(req.c_str() + r + 13, &e, 10);
-        if (*e == '-' && e[1] >= '0' && e[1] <= '9') to = strtoll(e + 1, nullptr, 10);
+        if (e && *e == '-' && e[1] >= '0' && e[1] <= '9') to = strtoll(e + 1, nullptr, 10);
         if (to > total - 1) to = total - 1;
     }
     if (from < 0 || from > to) { reply(c, "416 Range Not Satisfiable", ""); return; }
+    int sbuf = 1024 * 1024;
+    setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sbuf, sizeof(sbuf));
+    timeval tv = {30, 0};
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     std::string h = std::string("HTTP/1.1 ") + (partial ? "206 Partial Content" : "200 OK") +
         "\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: " +
         std::to_string(to - from + 1) + "\r\n";
@@ -798,43 +1995,52 @@ static void serveFile(int c, const std::string& req) {
         h += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
              std::to_string(total) + "\r\n";
     h += "Connection: close\r\n\r\n";
-    // مخزن إرسال كبير وبدون تأخير Nagle حتى لا يختنق الإرسال إلى نظام PS4
-    int sendWindow = 2 * 1024 * 1024, noDelay = 1;
-    setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sendWindow, sizeof(sendWindow));
-    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
     if (!sendAll(c, h.data(), h.size()) || head) return;
 
-    gReq++;
-    gReqKb = (to - from + 1) / 1024;
-    for (long long pos = from; pos <= to;) {
-        long long base = pos / CHUNK * CHUNK;
-        std::shared_ptr<Job> j;
-        bool ready = false;
-        time_t start = time(nullptr);
-        long long t0 = nowMs();
-        while (!ready && time(nullptr) - start < 900) {
-            {
-                std::lock_guard<std::mutex> lock(relayLock);
-                if (id != relayId) return;
-                // الجزء المطلوب أولاً ثم واحد بعده
-                j = getJob(base);
-                j->urgent = true;
-                ready = j->done;
-                for (int k = 1; k <= 6 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
-            }
-            if (!ready) usleep(2000);
+    // نطلب جزأين مقدماً حتى يبقى النقل مستمر
+    std::deque<std::shared_ptr<Job>> mine;
+    long long ask = from;
+    for (;;) {
+        while (mine.size() < 3 && ask <= to) {
+            long long len = to - ask + 1 < CHUNK ? to - ask + 1 : CHUNK;
+            mine.push_back(addJob(ask, len));
+            ask += len;
         }
-        gWaitMs += nowMs() - t0;
-        if (!ready) return;
-        long long skip = pos - base, n = j->len - skip;
-        if (n > to - pos + 1) n = to - pos + 1;
-        long long t1 = nowMs();
-        bool ok = sendAll(c, j->data.data() + skip, n);
-        gSendMs += nowMs() - t1;
-        if (!ok) return;
-        gTx += n;
-        pos += n;
+        if (mine.empty()) break;
+        std::shared_ptr<Job> j = mine.front();
+        bool ready = false;
+        unsigned long long start = nowMs();
+        while (!ready) {
+            {
+                std::unique_lock<std::mutex> lk(relayLock);
+                if (id != relayId) break;
+                if (j->done) { ready = true; break; }
+                if (relayPaused) {
+                    lk.unlock();
+                    usleep(100000);
+                    continue;
+                }
+                relayCv.wait_for(lk, std::chrono::milliseconds(200));
+            }
+            if (gDlCancel) break;
+            if (nowMs() - start > 180000) {   // 3 دقائق بلا بيانات
+                relayStalled = true;
+                setError("انقطع اتصال الهاتف — أعد فتح الصفحة لاستكمال الإرسال");
+                break;
+            }
+        }
+        if (!ready) break;
+        {
+            std::lock_guard<std::mutex> lock(relayLock);
+            if (id != relayId) break;
+        }
+        if (!sendAll(c, j->data.data(), j->data.size())) break;
+        relaySent += j->data.size();
+        relayStalled = false;
+        mine.pop_front();
+        dropJob(j);
     }
+    for (size_t i = 0; i < mine.size(); i++) dropJob(mine[i]);
 }
 
 // الموبايل يبدأ ملف جديد
@@ -842,25 +2048,47 @@ static void startRelay(int c, const std::string& req) {
     long long size = number(req, "size=");
     size_t a = req.find("name="), b = req.find(' ', 5);
     std::string name = (a != std::string::npos && b != std::string::npos && a < b)
-                           ? req.substr(a + 5, b - a - 5) : "game.pkg";
-    for (char& ch : name) if (ch == '"' || ch == '\\' || ch == '/' || ch == '?' || (unsigned char)ch <= 32) ch = '_';
+                           ? decode(req.substr(a + 5, b - a - 5)) : "game.pkg";
+    for (char& ch : name)
+        if (ch == '"' || ch == '\\' || ch == '/' || ch == '?' || (unsigned char)ch <= 32) ch = '_';
     if (size <= 0) { reply(c, "400 Bad Request", "الملف فارغ"); return; }
-    int id;
+    if (size > 64LL * 1024 * 1024 * 1024) { reply(c, "400 Bad Request", "حجم الملف غير صالح"); return; }
+    int conflict = 0;
+    int id = 0;
     {
         std::lock_guard<std::mutex> lock(queueLock);
-        if (gState == 1 || gState == 2 || gDone < queue.size()) {
-            reply(c, "409 Conflict", "يوجد تحميل آخر الآن");
-            return;
-        }
+        if (gState == 1 || gState == 2 || !queue.empty()) conflict = 1;
+    }
+    if (conflict) {
+        reply(c, "409 Conflict", "يوجد تحميل آخر الآن — انتظر انتهاءه أو اضغط إلغاء");
+        return;
+    }
+    {
         std::lock_guard<std::mutex> lock2(relayLock);
         id = ++relayId;
         relaySize = size;
+        relayName = name;
         jobs.clear();
-        gReq = gReqKb = gRx = gTx = 0;
-        gWaitMs = gSendMs = 0;
-        queue.push_back("http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
-                        std::to_string(id) + "/" + name);
+        relayRecv = 0;
+        relaySent = 0;
+        relayActive = true;
+        relayPaused = false;
+        relayStalled = false;
     }
+    std::string safeName;
+    for (unsigned char ch : name) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '-' || ch == '_') safeName += (char)ch;
+        else safeName += '_';
+    }
+    if (safeName.empty()) safeName = "game.pkg";
+    std::string url = "http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
+                      std::to_string(id) + "/" + safeName;
+    {
+        std::lock_guard<std::mutex> lock(queueLock);
+        queue.push_back(url);
+    }
+    saveState();
     reply(c, "200 OK", std::to_string(id));
 }
 
@@ -868,104 +2096,463 @@ static void startRelay(int c, const std::string& req) {
 static void wantPart(int c, const std::string& req) {
     int id = (int)number(req, "id=");
     std::string answer = "wait";
-    {
-        for (int tries = 0; tries < 500; tries++) {
-            if (tries) usleep(10000);
+    for (int tries = 0; tries < 400; tries++) {
+        bool sleepNeeded = false;
+        {
             std::lock_guard<std::mutex> lock(relayLock);
             if (id != relayId) { answer = "fail"; break; }
-            if (gRelayNow == id) {
-                if (gState == 3) { answer = "done"; break; }
-                if (gState == 4 || gState == 0) { answer = "fail"; break; }
-            }
-            std::shared_ptr<Job> pick;
-            time_t now = time(nullptr);
-            for (int any = 0; any < 2 && !pick; any++)   // المنتظَر أولاً
+            if (relayPaused) answer = "paused";
+            else if (gRelayNow == id && gState == 3) answer = "done";
+            else if (gState == 4) answer = "fail";
+            else if (relayStalled) { answer = "wait"; relayStalled = false; setError(""); }
+            else {
+                std::shared_ptr<Job> pick;
+                time_t now = time(nullptr);
                 for (size_t i = 0; i < jobs.size() && !pick; i++)
-                    if ((any || jobs[i]->urgent) && !jobs[i]->done && now - jobs[i]->taken > 30) pick = jobs[i];
-            if (pick) {
-                pick->taken = now;
-                answer = std::to_string(pick->seq) + " " + std::to_string(pick->off) + " " +
-                         std::to_string(pick->len);
-                break;
+                    if (!jobs[i]->done && now - jobs[i]->taken > 20) pick = jobs[i];
+                if (pick) {
+                    pick->taken = now;
+                    answer = std::to_string(pick->seq) + " " + std::to_string(pick->off) + " " +
+                             std::to_string(pick->len);
+                    break;
+                }
+                answer = "wait";
+                sleepNeeded = true;
             }
         }
+        if (answer != "wait" && answer != "paused") break;
+        if (sleepNeeded || answer == "paused") usleep(15000);
+        else usleep(5000);
     }
     reply(c, "200 OK", answer);
-}
-
-// فشل استلام الجزء: نطلبه من جديد فوراً بدل الانتظار 30 ثانية
-static void releaseJob(int seq) {
-    std::lock_guard<std::mutex> lock(relayLock);
-    for (size_t i = 0; i < jobs.size(); i++)
-        if (jobs[i]->seq == seq && !jobs[i]->done) jobs[i]->taken = 0;
 }
 
 // الموبايل يرسل الجزء المطلوب
 static void takePart(int c, const std::string& req) {
     int id = (int)number(req, "id="), seq = (int)number(req, "seq=");
+    long long crc = number(req, "crc=");
     size_t headEnd = req.find("\r\n\r\n");
     long long len = number(req, "Content-Length:");
     if (len < 0) len = number(req, "content-length:");
-    if (headEnd == std::string::npos || len <= 0 || len > CHUNK) { reply(c, "400 Bad Request", ""); return; }
+    if (headEnd == std::string::npos || len <= 0 || len > CHUNK) {
+        reply(c, "400 Bad Request", "طلب غير صالح");
+        return;
+    }
     int window = 2 * 1024 * 1024;
     setsockopt(c, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
     timeval tv = {30, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     std::vector<char> data(req.begin() + headEnd + 4, req.end());
-    long long got = data.size();
-    data.resize(len);
+    if ((long long)data.size() > len) data.resize((size_t)len);
+    long long got = (long long)data.size();
+    data.resize((size_t)len);
     while (got < len) {
-        int n = recv(c, data.data() + got, len - got, 0);
-        if (n <= 0) { releaseJob(seq); return; }
+        int n = recv(c, data.data() + got, (size_t)(len - got), 0);
+        if (n <= 0) return;   // اتصال انقطع
         got += n;
     }
+    if (crc >= 0) {
+        unsigned int want = (unsigned int)crc;
+        unsigned int have = crc32buf((const unsigned char*)data.data(), data.size());
+        if (want != have) {
+            reply(c, "400 Bad Request", "الجزء تالف (CRC)");
+            return;
+        }
+    }
+    bool accepted = false;
     {
         std::lock_guard<std::mutex> lock(relayLock);
         for (size_t i = 0; i < jobs.size(); i++)
             if (id == relayId && jobs[i]->seq == seq && jobs[i]->len == len && !jobs[i]->done) {
                 jobs[i]->data.swap(data);
                 jobs[i]->done = true;
-                gRx += len;
+                jobs[i]->taken = time(nullptr);
+                accepted = true;
+                break;
             }
     }
-    reply(c, "200 OK", "ok");
-}
-
-static void speedTest(int c, const std::string& req) {
-    long long len = number(req, "Content-Length:");
-    if (len < 0) len = number(req, "content-length:");
-    size_t headEnd = req.find("\r\n\r\n");
-    if (headEnd == std::string::npos || len <= 0 || len > 16 * 1024 * 1024) { reply(c, "400 Bad Request", ""); return; }
-    timeval tv = {30, 0};
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    long long got = req.size() - headEnd - 4;
-    std::vector<char> trash(64 * 1024);
-    while (got < len) {
-        int n = recv(c, trash.data(), trash.size(), 0);
-        if (n <= 0) return;
-        got += n;
+    if (accepted) {
+        relayRecv += (unsigned long long)len;
+        relayCv.notify_all();
+        reply(c, "200 OK", "ok");
+    } else {
+        reply(c, "404 Not Found", "الجزء غير مطلوب");
     }
-    reply(c, "200 OK", "ok");
 }
 
-static void handle(int c) {
-    timeval tv = {1, 0};
+// ===== صفحة الهاتف (أسود + أخضر، متوافقة مع الجوال) =====
+static const char* pageHtml() {
+    return R"XKPS(<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#00e676">
+<title>XKPS — تثبيت PKG على PS4</title>
+<style>
+:root{--bg:#000;--card:#0a0f0c;--card2:#0f1712;--line:#173a24;--grn:#00e676;--grn2:#00b85c;--txt:#e8fff0;--dim:#8fae9c;--red:#ff5252;--amber:#ffb300}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:#000;color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif}
+body{max-width:560px;margin:0 auto;padding:14px 12px 44px;background:radial-gradient(120% 60% at 50% 0%,#062012 0%,#000 60%)}
+h1{font-size:26px;margin:0;color:var(--grn);letter-spacing:1px}
+.sub{color:var(--dim);font-size:13px;margin-top:2px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-top:12px}
+.conn{display:flex;align-items:center;gap:8px;font-size:13px;margin-top:10px;color:var(--dim)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--red);box-shadow:0 0 8px var(--red)}
+.dot.on{background:var(--grn);box-shadow:0 0 10px var(--grn)}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#0b2417;color:var(--grn);border:1px solid var(--line)}
+.badge.fail{background:#2a0c0c;color:var(--red);border-color:#5a1a1a}
+.badge.warn{background:#2a2008;color:var(--amber);border-color:#5a4a1a}
+.taskname{font-weight:700;font-size:15px;margin:10px 0 6px;word-break:break-word}
+.bar{height:16px;background:#0e1a13;border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:10px 0 8px}
+.bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#00b85c,#00e676);border-radius:999px;transition:width .35s linear}
+.pct{font-size:30px;font-weight:800;color:var(--grn);line-height:1}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.stat{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px}
+.stat b{display:block;font-size:15px;margin-top:3px;color:#fff}
+.stat span{font-size:12px;color:var(--dim)}
+.err{display:none;margin-top:10px;padding:10px 12px;border-radius:12px;background:#280c0c;border:1px solid #5a1a1a;color:#ffb4b4;font-size:13px;line-height:1.5}
+.err.show{display:block}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+button{border:0;border-radius:12px;padding:13px 10px;font-size:15px;font-weight:700;font-family:inherit;cursor:pointer;min-height:48px}
+button:active{transform:scale(.98)}
+button:disabled{opacity:.35}
+.btn-g{background:var(--grn);color:#00140a}
+.btn-d{background:#1a2220;color:#fff;border:1px solid var(--line)}
+.btn-r{background:#2a0c0c;color:#ff8a8a;border:1px solid #5a1a1a}
+.btn-y{background:#2a2008;color:#ffd27a;border:1px solid #5a4a1a}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
+.tab{background:#0e1712;border:1px solid var(--line);color:var(--dim);border-radius:12px;padding:12px;text-align:center;font-weight:700;font-size:14px}
+.tab.on{background:#0c2a19;color:var(--grn);border-color:var(--grn2)}
+.pane{display:none;margin-top:12px}
+.pane.on{display:block}
+input[type=text]{width:100%;background:#050a07;border:1px solid var(--line);border-radius:12px;color:#fff;padding:14px;font-size:15px;direction:ltr;outline:none}
+input[type=text]:focus{border-color:var(--grn)}
+input[type=file]{width:100%;color:var(--dim);font-size:13px;padding:8px 0}
+.btn-full{width:100%;margin-top:10px}
+.note{font-size:12px;color:var(--dim);line-height:1.6;margin-top:8px}
+.msg{font-size:13px;margin-top:8px;min-height:18px;color:var(--grn)}
+.msg.bad{color:var(--red)}
+.upl{display:none;margin-top:12px}
+.upl.show{display:block}
+.small{font-size:12px;color:var(--dim)}
+.toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(30px);background:#0c2a19;border:1px solid var(--grn2);color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:9;max-width:90%;text-align:center}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.linkbox{font-size:11px;color:var(--dim);direction:ltr;word-break:break-all;margin-top:6px}
+hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+</style>
+</head>
+<body>
+<div style="display:flex;justify-content:space-between;align-items:flex-start">
+  <div><h1>XKPS</h1><div class="sub">أداة تثبيت PKG من الهاتف إلى PS4</div></div>
+  <div style="font-size:26px">🎮</div>
+</div>
+<div class="conn"><span id="dot" class="dot"></span><span id="connTxt">جارٍ الاتصال بـ PS4...</span></div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+    <span id="stage" class="badge">جاهز</span>
+    <span id="stateTxt" class="small"></span>
+  </div>
+  <div id="taskName" class="taskname">لا توجد مهمة</div>
+  <div class="bar"><i id="bar"></i></div>
+  <div style="display:flex;justify-content:space-between;align-items:flex-end">
+    <span id="pct" class="pct">0%</span>
+    <span id="etaTxt" class="small">الوقت المتبقي: —</span>
+  </div>
+  <div class="grid">
+    <div class="stat"><span>سرعة التحميل</span><b id="spd">0 B/s</b></div>
+    <div class="stat"><span>الحجم المنقول</span><b id="size">0 / 0</b></div>
+    <div class="stat"><span>المتبقي</span><b id="left">—</b></div>
+    <div class="stat"><span>الاتصال بالـ PS4</span><b id="ps4">—</b></div>
+  </div>
+  <div id="err" class="err"></div>
+  <div class="linkbox" id="linkBox"></div>
+  <div class="btns">
+    <button id="bPause" class="btn-y" onclick="act('pause')">⏸ إيقاف مؤقت</button>
+    <button id="bResume" class="btn-g" onclick="act('resume')">▶ استئناف</button>
+    <button id="bRetry" class="btn-d" onclick="act('retry')">↻ إعادة المحاولة</button>
+    <button id="bCancel" class="btn-r" onclick="act('cancel')">✕ إلغاء</button>
+  </div>
+</div>
+
+<div class="tabs">
+  <div id="tabLink" class="tab on" onclick="showTab(0)">إرسال رابط</div>
+  <div id="tabFile" class="tab" onclick="showTab(1)">رفع ملف من الهاتف</div>
+</div>
+
+<div id="paneLink" class="pane on">
+  <div class="card">
+    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">يدعم HTTP / HTTPS وروابط AkiraBox وروابط التحميل المباشرة لملف PKG</div>
+    <input id="url" type="text" inputmode="url" autocomplete="off" placeholder="https://example.com/game.pkg" onkeydown="if(event.key==='Enter')sendLink()">
+    <button id="bSend" class="btn-g btn-full" onclick="sendLink()">🚀 إرسال الرابط إلى PS4</button>
+    <div id="linkMsg" class="msg"></div>
+    <div class="note">بعد إرسال الرابط يتولى PS4 التحميل والتثبيت في الخلفية — يمكنك إغلاق هذه الصفحة.</div>
+  </div>
+</div>
+
+<div id="paneFile" class="pane">
+  <div class="card">
+    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">اختر ملف PKG من هاتفك — يُرسل مباشرة إلى PS4 بدون تخزين كامل على الهاتف</div>
+    <input id="file" type="file" accept=".pkg" onchange="onPick()">
+    <div id="fileInfo" class="small">لم يتم اختيار ملف</div>
+    <button id="bUp" class="btn-g btn-full" onclick="beginUpload()">⬆ رفع وتثبيت</button>
+    <button id="bResumeUp" class="btn-y btn-full" onclick="resumeUpload()" style="display:none">▶ استئناف إرسال الملف السابق</button>
+    <div id="upMsg" class="msg"></div>
+    <div id="upl" class="upl">
+      <div class="bar"><i id="ubar"></i></div>
+      <div style="display:flex;justify-content:space-between" class="small">
+        <span id="upPct">0%</span><span id="upSpd">0 B/s</span>
+      </div>
+      <div class="note">⚠️ أبقِ هذه الصفحة مفتوحة حتى ينتهي رفع الملف. إذا انقطع الاتصال اضغط «إعادة المحاولة».</div>
+    </div>
+  </div>
+</div>
+
+<div class="note" style="text-align:center;margin-top:16px">لا تغلق تطبيق XKPS على PS4 أثناء التثبيت</div>
+<div id="toast" class="toast"></div>
+
+<script>
+const $=id=>document.getElementById(id);
+let S=null, up={id:0,file:null,size:0,running:false,done:false,acked:0,speed:0,timer:null,netErr:false,failed:false};
+let lastUpBytes=0, lastUpT=0;
+
+function fmtB(n){n=Number(n)||0;if(n<0)n=0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(i>1?2:1):Math.round(n))+' '+u[i]}
+function fmtSpd(b){b=Number(b)||0;if(b<=0)return '0 B/s';return fmtB(b)+'/s'}
+function fmtT(s){if(s===null||s===undefined||s<0||!isFinite(s))return '—';s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':'+String(m).padStart(2,'0'):String(m))+':'+String(x).padStart(2,'0')}
+function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2200)}
+
+let CRC=null;
+function crc32(u8){if(!CRC){CRC=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);CRC[i]=c>>>0}}let c=0xFFFFFFFF;for(let i=0;i<u8.length;i++)c=CRC[(c^u8[i])&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0}
+
+function setConn(ok){
+  $('dot').className='dot'+(ok?' on':'');
+  $('connTxt').textContent=ok?'متصل بـ PS4':'تعذر الاتصال بالـ PS4 — تحقق من الشبكة';
+  $('ps4').textContent=ok?'متصل':'غير متصل';
+}
+function showTab(i){
+  $('tabLink').classList.toggle('on',i===0);$('tabFile').classList.toggle('on',i===1);
+  $('paneLink').classList.toggle('on',i===0);$('paneFile').classList.toggle('on',i===1);
+}
+function render(s){
+  S=s;
+  const st=$('stage');
+  st.textContent=s.stageAr||'جاهز';
+  st.className='badge'+(s.stage===6?' fail':(s.paused?' warn':''));
+  $('taskName').textContent=s.name||'لا توجد مهمة';
+  const pct=Math.max(0,Math.min(100,Number(s.pct)||0));
+  $('bar').style.width=pct+'%';
+  $('pct').textContent=Math.round(pct)+'%';
+  $('spd').textContent=fmtSpd(s.speed);
+  $('size').textContent=fmtB(s.done)+' / '+fmtB(s.total);
+  $('left').textContent=(s.total>0&&s.done<=s.total)?fmtB(s.total-s.done):'—';
+  $('etaTxt').textContent='الوقت المتبقي: '+fmtT(s.eta);
+  $('stateTxt').textContent=s.mode===2?'عبر الهاتف':(s.mode===1?'BGFT':(s.mode===3?'تحميل محلي':''));
+  const err=$('err');
+  if(s.error){err.textContent=s.error;err.classList.add('show')}else{err.classList.remove('show')}
+  $('linkBox').textContent=s.link?('الرابط: '+s.link):'';
+  const running=s.state===1||s.state===2;
+  $('bPause').disabled=!(s.state===2&&!s.paused);
+  $('bResume').disabled=!(s.state===2&&s.paused);
+  $('bRetry').disabled=!(s.state===4||s.state===0&&false);
+  $('bCancel').disabled=!running;
+  // relay / upload
+  const R=s.relay||{};
+  if(R.active&&R.size>0){
+    if(!up.running){
+      $('bResumeUp').style.display=(up.file&&up.file.size===R.size)?'block':'none';
+    }
+    if(R.stalled)$('upMsg').textContent='انقطع اتصال الهاتف — اضغط إعادة المحاولة أو استئنف الإرسال';
+  } else if(!up.running){
+    $('bResumeUp').style.display='none';
+  }
+  renderUpload(R);
+}
+function renderUpload(R){
+  R=R||((S&&S.relay)||{});
+  if(!up.size) return;
+  const acked=Math.max(up.acked, Number(R.received)||0);
+  const pct=Math.min(100,acked*100/up.size);
+  $('upl').classList.add('show');
+  $('ubar').style.width=pct+'%';
+  $('upPct').textContent='نقل من الهاتف: '+Math.round(pct)+'% ('+fmtB(acked)+' / '+fmtB(up.size)+')';
+  $('upSpd').textContent=fmtSpd(up.speed);
+}
+async function poll(){
+  try{
+    const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),2500);
+    const r=await fetch('/api/status?t='+Date.now(),{cache:'no-store',signal:ctl.signal});
+    clearTimeout(tm);
+    if(!r.ok) throw 0;
+    render(await r.json());setConn(true);
+  }catch(e){setConn(false)}
+  setTimeout(poll,700);
+}
+async function act(a){
+  try{
+    const r=await fetch('/api/'+a,{method:'POST'});
+    const j=await r.json();
+    toast(j.msg||'تم');
+  }catch(e){toast('تعذر الاتصال بالـ PS4')}
+}
+async function sendLink(){
+  const u=$('url').value.trim();
+  if(!u){toast('أدخل رابطاً أولاً');return}
+  $('bSend').disabled=true;$('linkMsg').textContent='جارٍ الإرسال...';$('linkMsg').className='msg';
+  try{
+    const r=await fetch('/api/link',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:u});
+    const j=await r.json();
+    $('linkMsg').textContent=j.msg||'';
+    $('linkMsg').className='msg'+(j.ok?'':' bad');
+    if(j.ok){localStorage.setItem('xkps_last_url',u);$('url').value=''}
+  }catch(e){$('linkMsg').textContent='تعذر الاتصال بالـ PS4';$('linkMsg').className='msg bad'}
+  $('bSend').disabled=false;
+}
+function onPick(){
+  const f=$('file').files[0];
+  if(!f){$('fileInfo').textContent='لم يتم اختيار ملف';return}
+  $('fileInfo').textContent=f.name+' — '+fmtB(f.size);
+  const R=(S&&S.relay)||{};
+  if(R.active&&R.size===f.size&&!up.running){
+    $('bResumeUp').style.display='block';
+  } else $('bResumeUp').style.display='none';
+  $('upMsg').textContent='';
+}
+function resetUp(){up.running=false;if(up.timer){clearInterval(up.timer);up.timer=null}}
+async function beginUpload(){
+  const f=$('file').files[0];
+  if(!f){toast('اختر ملف PKG أولاً');return}
+  if(!f.name.toLowerCase().endsWith('.pkg')){ if(!confirm('الملف لا ينتهي بـ .pkg — المتابعة؟'))return; }
+  const R=(S&&S.relay)||{};
+  if(R.active&&R.id&&R.size>0&&R.size!==f.size){
+    if(!confirm('يوجد رفع آخر قيد التنفيذ. إلغاؤه وبدء رفع هذا الملف؟'))return;
+    try{await fetch('/api/cancel',{method:'POST'})}catch(e){}
+    await sleep(900);
+  }
+  if(R.active&&R.id&&R.size===f.size){ startUpload(f,R.id); return; }
+  startUpload(f,0);
+}
+function resumeUpload(){
+  const f=$('file').files[0];
+  const R=(S&&S.relay)||{};
+  if(!f){toast('اختر نفس الملف أولاً');return}
+  if(!R.active||!R.id){toast('لا توجد مهمة رفع نشطة');return}
+  if(f.size!==R.size){toast('حجم الملف لا يطابق الملف السابق');return}
+  startUpload(f,R.id);
+}
+async function startUpload(file,resumeId){
+  resetUp();
+  up.file=file;up.size=file.size;up.done=false;up.failed=false;up.acked=0;up.speed=0;up.netErr=false;up.id=resumeId||0;
+  let id=resumeId||0;
+  if(!id){
+    try{
+      const r=await fetch('/api/start?size='+file.size+'&name='+encodeURIComponent(file.name),{method:'POST'});
+      const t=await r.text();
+      if(!r.ok){$('upMsg').textContent=t||'تعذر بدء الرفع';$('upMsg').className='msg bad';return}
+      id=parseInt(t,10)||0;
+    }catch(e){$('upMsg').textContent='تعذر الاتصال بالـ PS4';$('upMsg').className='msg bad';return}
+  }
+  up.id=id;up.running=true;
+  localStorage.setItem('xkps_relay',JSON.stringify({id:id,size:file.size,name:file.name}));
+  $('upMsg').textContent='جارٍ الإرسال — أبقِ الصفحة مفتوحة';$('upMsg').className='msg';
+  $('upl').classList.add('show');
+  lastUpBytes=0;lastUpT=Date.now();
+  up.timer=setInterval(()=>{
+    const now=Date.now(),dt=(now-lastUpT)/1000;
+    if(dt>0){up.speed=(up.acked-lastUpBytes)/dt;lastUpBytes=up.acked;lastUpT=now}
+    renderUpload();
+  },1000);
+  const wt=async(url)=>{
+    const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),15000);
+    try{const r=await fetch(url,{cache:'no-store',signal:ctl.signal});clearTimeout(tm);return await r.text()}
+    catch(e){clearTimeout(tm);throw e}
+  };
+  const worker=async()=>{
+    while(up.running&&!up.done&&!up.failed){
+      try{
+        const t=await wt('/api/want?id='+up.id);
+        if(!up.running)break;
+        if(t==='done'){up.done=true;break}
+        if(t==='fail'){up.failed=true;up.running=false;break}
+        if(t==='paused'){await sleep(400);continue}
+        if(t==='wait'||t===''){await sleep(120);continue}
+        const p=t.split(' ').map(Number);
+        if(p.length!==3||p[1]<0||p[2]<=0||p[1]+p[2]>up.size){await sleep(200);continue}
+        const ab=await file.slice(p[1],p[1]+p[2]).arrayBuffer();
+        const u8=new Uint8Array(ab);
+        const crc=crc32(u8);
+        const r=await fetch('/api/chunk?id='+up.id+'&seq='+p[0]+'&crc='+crc,{method:'POST',body:u8});
+        if(!r.ok){await sleep(300);continue}
+        up.acked+=u8.length;up.netErr=false;renderUpload();
+      }catch(e){up.netErr=true;await sleep(1000)}
+    }
+  };
+  await Promise.all([worker(),worker(),worker()]);
+  if(up.timer){clearInterval(up.timer);up.timer=null}
+  up.running=false;
+  if(up.done){localStorage.removeItem('xkps_relay');$('upMsg').textContent='اكتمل إرسال الملف إلى PS4 ✔'}
+  else if(up.failed){$('upMsg').textContent='توقفت العملية على PS4 — اضغط إعادة المحاولة';$('upMsg').className='msg bad'}
+  else {$('upMsg').textContent='انقطع الإرسال — اضغط «رفع وتثبيت» أو «إعادة المحاولة» للمتابعة';$('upMsg').className='msg bad'}
+}
+window.addEventListener('beforeunload',function(e){
+  if(up.running){e.preventDefault();e.returnValue='';return ''}
+});
+(function init(){
+  const u=localStorage.getItem('xkps_last_url');
+  if(u)$('url').value=u;
+  poll();
+})();
+</script>
+</body>
+</html>
+)XKPS";
+}
+
+static void handleConnection(int c) {
+    timeval tv = {2, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int nd = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
     std::string req;
-    char buf[1024];
-    while (req.size() < 8192 && req.find("\r\n\r\n") == std::string::npos) {
+    char buf[2048];
+    while (req.size() < 16384 && req.find("\r\n\r\n") == std::string::npos) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
     }
-    if (req.compare(0, 7, "GET /f/") == 0 ||
-        req.compare(0, 8, "HEAD /f/") == 0) { serveFile(c, req); close(c); return; }
-    if (req.compare(0, 12, "POST /start?") == 0) { startRelay(c, req); close(c); return; }
-    if (req.compare(0, 10, "GET /want?") == 0) { wantPart(c, req); close(c); return; }
-    if (req.compare(0, 11, "POST /speed") == 0) { speedTest(c, req); close(c); return; }
-    if (req.compare(0, 12, "POST /chunk?") == 0) { takePart(c, req); close(c); return; }
-    bool head = req.compare(0, 12, "HEAD /m.json") == 0;
-    if (head || req.compare(0, 11, "GET /m.json") == 0) {
+    if (req.empty()) { close(c); return; }
+
+    size_t lineEnd = req.find("\r\n");
+    std::string line = lineEnd == std::string::npos ? req : req.substr(0, lineEnd);
+
+    auto finish = [&](const char* status, const char* type, const std::string& body) {
+        replyFull(c, status, type, body);
+        close(c);
+    };
+
+    if (startsWith(req, "GET /f/") || startsWith(req, "HEAD /f/")) {
+        serveFile(c, req);
+        close(c);
+        return;
+    }
+    if (startsWith(req, "POST /start?") || startsWith(req, "POST /api/start?")) {
+        startRelay(c, req);
+        close(c);
+        return;
+    }
+    if (startsWith(req, "GET /want?") || startsWith(req, "GET /api/want?")) {
+        wantPart(c, req);
+        close(c);
+        return;
+    }
+    if (startsWith(req, "POST /chunk?") || startsWith(req, "POST /api/chunk?")) {
+        takePart(c, req);
+        close(c);
+        return;
+    }
+    bool head = startsWith(req, "HEAD /m.json");
+    if (head || startsWith(req, "GET /m.json")) {
         std::string out;
         {
             std::lock_guard<std::mutex> lock(manifestLock);
@@ -977,63 +2564,122 @@ static void handle(int c) {
         close(c);
         return;
     }
-    std::string msg;
-    if (req.compare(0, 7, "GET /?u") == 0) {
-        size_t a = req.find('='), b = req.find(' ', 4);
-        if (a != std::string::npos && b != std::string::npos && b > a) {
-            std::string raw = decode(req.substr(a + 1, b - a - 1)), url;
-            while (!raw.empty() && raw.front() == ' ') raw.erase(0, 1);
-            while (!raw.empty() && raw.back() == ' ') raw.pop_back();
-            for (char ch : raw) if (ch == ' ') url += "%20"; else url += ch;
-            if (!url.empty() && url.find("://") == std::string::npos) url = "http://" + url;
-            std::lock_guard<std::mutex> lock(queueLock);
-            if (url.compare(0, 4, "http") == 0 && queue.size() < 100) {
-                queue.push_back(url);
-                msg = "<p>تمت إضافة الرابط إلى القائمة</p>";
-            } else msg = "<p>رابط غير صالح أو القائمة ممتلئة</p>";
-        }
+    if (startsWith(req, "GET /api/status") || startsWith(req, "GET /status") ||
+        startsWith(req, "GET /state")) {
+        finish("200 OK", "application/json; charset=utf-8", statusJson());
+        return;
     }
-    std::string page =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
-        "<!doctype html><html dir=rtl><meta name=viewport content='width=device-width'>"
-        "<body style='background:#000;color:#3f6;font-family:sans-serif;padding:24px'>"
-        "<h1>XKPS</h1><form><input name=u type=text required placeholder='ضع هنا رابط PKG' "
-        "style='width:100%;padding:14px' dir=ltr><button style='width:100%;padding:14px;margin-top:12px'>"
-        "إرسال</button></form>" + msg +
-        "<hr style='margin:28px 0'><h2>رفع ملف مباشر</h2><input id=f type=file accept='.pkg' style='width:100%;padding:14px 0'>"
-        "<button id=b style='width:100%;padding:14px'>رفع وتثبيت</button><p id=s></p><button id=q style='width:100%;padding:14px'>اختبار سرعة الشبكة</button><p id=m></p>"
-        "<p style='color:#999'>للتحميل بدون إبقاء الصفحة مفتوحة: شغل تطبيق HTTP Server على الموبايل وحط رابط الملف فوق</p>"
-        "<script>q.onclick=async function(){q.disabled=true;m.textContent='جاري الاختبار...';var t=Date.now();"
-        "try{await fetch('/speed',{method:'POST',body:new Uint8Array(4194304)});"
-        "m.textContent='الموبايل إلى PS4: '+(4000/(Date.now()-t)).toFixed(2)+' MB/s'}catch(e){m.textContent='فشل الاختبار'}q.disabled=false};"
-        "b.onclick=async function(){var x=f.files[0];if(!x){s.textContent='اختر ملف PKG';return}"
-        "b.disabled=true;var end='';"
-        "var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator(),g=a.createGain();"
-        "g.gain.value=0.01;o.frequency.value=30;o.connect(g);g.connect(a.destination);o.start();"
-        "try{var r=await fetch('/start?size='+x.size+'&name='+encodeURIComponent(x.name),{method:'POST'});"
-        "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
-        "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';window.onbeforeunload=function(){return true};"
-        "var sent=0,tw=0,tr=0,ts=0;async function w(){var errors=0;while(!end){try{var a0=Date.now();var t=await(await fetch('/want?id='+id)).text();errors=0;"
-        "if(t=='done'||t=='fail'){end=t;break}if(t=='wait'){tw+=Date.now()-a0;continue}var p=t.split(' ').map(Number);if(p.length!=3||!(p[2]>0))continue;"
-        "var a1=Date.now();var d=await x.slice(p[1],p[1]+p[2]).arrayBuffer();var a2=Date.now();"
-        "var c=await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:d});if(!c.ok)throw 0;var a3=Date.now();"
-        "tw+=a1-a0;tr+=a2-a1;ts+=a3-a2;sent+=p[2];var mb=sent/1048576;"
-        "s.textContent='قراءة: '+(mb*1000/Math.max(tr,1)).toFixed(2)+' MB/s | إرسال: '+(mb*1000/Math.max(ts,1)).toFixed(2)+' MB/s | انتظار PS4: '+Math.round(100*tw/Math.max(tw+tr+ts,1))+'% - خلي الصفحة مفتوحة'}"
-        "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
-        "await Promise.all([w(),w(),w(),w(),w()]);window.onbeforeunload=null;"
-        "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
-        "}catch(e){s.textContent='تعذر الاتصال'}a.close();b.disabled=false}</script>";
-    send(c, page.data(), page.size(), 0);
-    close(c);
+    if (startsWith(req, "POST /api/pause")) {
+        bool ok = taskPause();
+        finish("200 OK", "application/json; charset=utf-8",
+               std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" +
+               (ok ? "تم الإيقاف المؤقت" : "الإيقاف المؤقت غير متاح الآن") + "\"}");
+        return;
+    }
+    if (startsWith(req, "POST /api/resume")) {
+        bool ok = taskResume();
+        finish("200 OK", "application/json; charset=utf-8",
+               std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" +
+               (ok ? "تم الاستئناف" : "الاستئناف غير متاح الآن") + "\"}");
+        return;
+    }
+    if (startsWith(req, "POST /api/retry")) {
+        std::string m = apiRetry();
+        finish("200 OK", "application/json; charset=utf-8",
+               "{\"ok\":true,\"msg\":\"" + jsonEscape(m) + "\"}");
+        return;
+    }
+    if (startsWith(req, "POST /api/cancel")) {
+        apiCancel();
+        finish("200 OK", "application/json; charset=utf-8",
+               "{\"ok\":true,\"msg\":\"تم إلغاء المهمة\"}");
+        return;
+    }
+    if (startsWith(req, "POST /api/link") || startsWith(req, "POST /?u=")) {
+        // نقرأ الجسم إن وجد
+        long long clen = number(req, "Content-Length:");
+        if (clen < 0) clen = number(req, "content-length:");
+        size_t he = req.find("\r\n\r\n");
+        std::string body = he == std::string::npos ? "" : req.substr(he + 4);
+        if (clen > 0 && clen <= 8192) {
+            while ((long long)body.size() < clen) {
+                int n = recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                body.append(buf, n);
+            }
+            if ((long long)body.size() > clen) body.resize((size_t)clen);
+        }
+        std::string raw = body;
+        if (raw.empty()) {
+            size_t a = req.find('=');
+            size_t b = req.find(' ', a == std::string::npos ? 0 : a);
+            if (a != std::string::npos && b != std::string::npos && b > a)
+                raw = decode(req.substr(a + 1, b - a - 1));
+        }
+        if (raw.find("http") != 0) {
+            // ربما JSON {"url":"..."}
+            size_t q1 = raw.find('"'), q2 = q1 == std::string::npos ? std::string::npos : raw.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos && raw.find("url") != std::string::npos) {
+                size_t vq = raw.find(':', q2);
+                size_t s1 = vq == std::string::npos ? std::string::npos : raw.find('"', vq + 1);
+                size_t s2 = s1 == std::string::npos ? std::string::npos : raw.find('"', s1 + 1);
+                if (s1 != std::string::npos && s2 != std::string::npos) raw = raw.substr(s1 + 1, s2 - s1 - 1);
+            }
+        }
+        auto res = enqueueLink(raw);
+        finish("200 OK", "application/json; charset=utf-8",
+               std::string("{\"ok\":") + (res.first ? "true" : "false") + ",\"msg\":\"" +
+               jsonEscape(res.second) + "\"}");
+        return;
+    }
+    if (startsWith(req, "GET /?u=") || startsWith(req, "GET /api/link")) {
+        size_t a = req.find('='), b = req.find(' ', a == std::string::npos ? 0 : a);
+        std::string raw;
+        if (a != std::string::npos && b != std::string::npos && b > a)
+            raw = decode(req.substr(a + 1, b - a - 1));
+        auto res = enqueueLink(raw);
+        finish("200 OK", "text/html; charset=utf-8",
+               std::string("<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\">"
+               "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+               "<body style=\"background:#000;color:#00e676;font-family:sans-serif;padding:24px\">"
+               "<h1>XKPS</h1><p>") + res.second +
+               "</p><p><a style=\"color:#00e676\" href=\"/\">رجوع</a></p></body></html>");
+        return;
+    }
+    // الصفحة الرئيسية
+    finish("200 OK", "text/html; charset=utf-8", pageHtml());
 }
 
-// كل اتصال في خيط، حتى لا يوقف الرفع أو التنزيل بقية الطلبات
-static void serve(int server) {
-    int c = accept(server, nullptr, nullptr);
-    if (c < 0) { usleep(100000); return; }
-    std::thread(handle, c).detach();
+// كل اتصال في خيط، بعدد محدود لحماية موارد الجهاز
+static std::mutex connLock;
+static std::condition_variable connCv;
+static std::deque<int> connQueue;
+
+static void serveLoop(int server) {
+    for (;;) {
+        int c = accept(server, nullptr, nullptr);
+        if (c < 0) { usleep(100000); continue; }
+        {
+            std::lock_guard<std::mutex> lk(connLock);
+            if (connQueue.size() >= 64) { close(c); continue; }
+            connQueue.push_back(c);
+        }
+        connCv.notify_one();
+    }
 }
 
+static void workerLoop() {
+    for (;;) {
+        int c;
+        {
+            std::unique_lock<std::mutex> lk(connLock);
+            connCv.wait(lk, [] { return !connQueue.empty(); });
+            c = connQueue.front();
+            connQueue.pop_front();
+        }
+        handleConnection(c);
+    }
+}
 namespace xkmedia {   // اسم خاص حتى لا يتعارض مع ui.h
 
 // ===== فيديو الخلفية والأغنية (مدمجة داخل الملف) =====
@@ -5827,19 +7473,27 @@ static std::vector<unsigned char> videoData;
 static std::vector<size_t> frames;          // مكان كل فريم داخل البيانات
 static std::vector<uint32_t> slotPix[SLOTS];
 static std::atomic<long> slotReady[SLOTS];
-static std::atomic<long> nextJob(0), nextShow(0);
+static std::atomic<long long> nextJob(0), nextShow(0);
 
 // خيوط تفك الفريمات مسبقاً حتى لا يتعطل الرسم
 static void videoWorker() {
-    Jpeg* j = new Jpeg();
+    std::unique_ptr<Jpeg> holder(new Jpeg());
+    Jpeg& j = *holder;
     for (;;) {
-        long seq = nextJob++;
+        long long seq = nextJob++;
         while (seq - nextShow >= SLOTS) usleep(5000);
-        size_t at = frames[seq % frames.size()];
-        uint32_t len = 0;
-        memcpy(&len, &videoData[at], 4);
-        jpegDecode(*j, &videoData[at + 4], len, slotPix[seq % SLOTS].data(), VW, VH);
-        slotReady[seq % SLOTS] = seq;
+        int slot = (int)(seq % SLOTS);
+        if (frames.empty()) { usleep(100000); slotReady[slot] = seq; continue; }
+        size_t at = frames[(size_t)(seq % (long long)frames.size())];
+        bool ok = false;
+        if (at + 4 <= videoData.size()) {
+            uint32_t len = 0;
+            memcpy(&len, &videoData[at], 4);
+            if (len > 0 && len <= videoData.size() - at - 4)
+                ok = jpegDecode(j, &videoData[at + 4], len, slotPix[slot].data(), VW, VH);
+        }
+        if (!ok) memset(slotPix[slot].data(), 0, slotPix[slot].size() * sizeof(uint32_t));
+        slotReady[slot] = seq;
     }
 }
 
@@ -5868,13 +7522,14 @@ static void videoOpen(SDL_Renderer* r) {
 }
 
 // يرجع false إذا ما في فيديو جاهز، فتظهر الخلفية القديمة
-static bool videoDraw(SDL_Renderer* r, Uint32 now, bool freeze) {
+static bool videoDraw(SDL_Renderer* r, Uint32 now) {
     if (!videoTex) return false;
     static Uint32 last = 0;
     static bool have = false;
-    long seq = nextShow;
-    if (!freeze && (!have || now - last >= 1000 / VFPS) && slotReady[seq % SLOTS] == seq) {
-        SDL_UpdateTexture(videoTex, nullptr, slotPix[seq % SLOTS].data(), VW * 4);
+    long long seq = nextShow;
+    int slot = (int)(seq % SLOTS);
+    if ((!have || now - last >= 1000 / VFPS) && slotReady[slot] == seq) {
+        SDL_UpdateTexture(videoTex, nullptr, slotPix[slot].data(), VW * 4);
         nextShow = seq + 1;
         // توقيت ثابت حتى لا تتقطع الحركة
         last = have && now - last < 3000 / VFPS ? last + 1000 / VFPS : now;
@@ -5924,7 +7579,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v19");
+    notify("1 start v17");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -5949,10 +7604,15 @@ int main(int, char**) {
     int server = startServer();
     std::string ip = localIp();
     bool online = server >= 0 && !ip.empty();
-    // accept() blocks, so the server runs on its own thread
-    if (server >= 0) std::thread([server] { for (;;) serve(server); }).detach();
+    if (server >= 0) {
+        std::thread([server] { serveLoop(server); }).detach();
+        for (int i = 0; i < 10; i++) std::thread(workerLoop).detach();
+    }
     notify(online ? "4 network ok" : "4 network failed");
+    loadState();
     std::thread(checker).detach();
+    std::thread(monitor).detach();
+
     using qrcodegen::QrCode;
     const std::string link = "http://" + ip + ":" + std::to_string(PORT) + "/";
     const QrCode qr = QrCode::encodeText(link.c_str(), QrCode::Ecc::MEDIUM);
@@ -5962,23 +7622,23 @@ int main(int, char**) {
     padOpen();
     xkmedia::videoOpen(r);
     xkmedia::musicStart();
-    Uint32 frame = 0, lastPoll = 0, lastMove = 0;
+    Uint32 frame = 0;
     unsigned int oldButtons = 0;
-    bool paused = false;
-    int shownTask = -1;
-    unsigned long done = 0, total = 0;
-    double speed = 0, shown = 0;
     SDL_Texture* icon = nullptr;
     int iconVer = 0;
     std::vector<SDL_Texture*> covers = loadCovers(r);
+    double shown = 0;
+    unsigned long long lastMoveVal = 0;
+    int lastTaskSeen = -2;
+    Uint32 lastMove = 0;
+
     while (true) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        // أثناء التحميل نثبّت آخر صورة من الفيديو حتى لا يأخذ من المعالج
-        if (xkmedia::videoDraw(r, now, gState == 2)) {
+        if (xkmedia::videoDraw(r, now)) {
             // الفيديو هو الخلفية
         } else if (covers.empty()) {
             for (int i = 0; i < 120; i++) {
@@ -5994,71 +7654,52 @@ int main(int, char**) {
                 SDL_RenderCopy(r, covers[i % covers.size()], nullptr, &d);
             }
         }
-        int task = gTask, state = gState;
-        if (task != shownTask) { shownTask = task; done = total = 0; speed = 0; shown = 0; paused = false; lastPoll = lastMove = now; }
+
+        int task = gTask;
+        int state = gState;
+        int stage = gStage;
+        bool paused = gPaused || gDlPause || relayPaused;
+        if (task != lastTaskSeen) {
+            lastTaskSeen = task;
+            shown = 0;
+            lastMoveVal = gProgDone;
+            lastMove = now;
+        }
+        if (gProgDone != lastMoveVal) {
+            lastMoveVal = gProgDone;
+            lastMove = now;
+        }
+
         unsigned int buttons = padButtons(), pressed = buttons & ~oldButtons;
         oldButtons = buttons;
-        if (state == 2 && task < 0) {      // مرحلة التحميل إلى الجهاز
-            if (pressed & 0x8000) { paused = !paused; gDlPause = paused; speed = 0; lastMove = now; }
-            else if (pressed & 0x2000) { gDlCancel = true; gDlPause = false; }
-            if (now - lastPoll >= 1000) {
-                unsigned long cur = gDlDone;
-                if (cur > done) lastMove = now;
-                speed = cur >= done ? (cur - done) / 1048576.0 * 1000 / (now - lastPoll) : 0;
-                done = cur;
-                total = gDlTotal;
-                lastPoll = now;
-            }
+        if (state == 2 && (pressed & 0x8000)) {            // مربع: إيقاف مؤقت / متابعة
+            bool ok = paused ? taskResume() : taskPause();
+            if (!ok) notify("pause not available");
+        } else if (state == 2 && (pressed & 0x2000)) {     // دائرة: إلغاء
+            apiCancel();
+            notify("cancelled");
+            shown = 0;
         }
-        if (state == 2 && task >= 0) {
-            if (pressed & 0x8000) {            // مربع: إيقاف مؤقت / متابعة
-                int (*fn)(int) = paused ? gResume : gPause;
-                if (fn && fn(task) == 0) { paused = !paused; speed = 0; lastMove = now; }
-                else notify("pause not available");
-            } else if (pressed & 0x2000) {     // دائرة: إلغاء
-                int stopped = gStop ? gStop(task) : -1;
-                int removed = gRemove ? gRemove(task) : -1;
-                if (stopped == 0 || removed == 0) {
-                    gTask = -1; gState = 0; setName("");
-                    setIcon(std::vector<unsigned char>());
-                    task = -1; state = 0;
-                    notify("cancelled");
-                } else notify("cancel failed - use Notifications");
-            }
-        }
+
         if (gIconVer != iconVer) {
-            std::lock_guard<std::mutex> lock(nameLock);
-            iconVer = gIconVer;
-            if (icon) { SDL_DestroyTexture(icon); icon = nullptr; }
-            if (!gIcon.empty()) icon = pngTexture(r, gIcon, 340);
-        }
-        if (state == 2 && task >= 0 && gProgress && now - lastPoll >= 1000) {
-            BgftProgress p;
-            memset(&p, 0, sizeof(p));
-            if (gProgress(task, &p) == 0) {
-                unsigned long cur = p.lengthTotal ? p.transferredTotal : p.transferred;
-                if (cur > done) lastMove = now;
-                if (cur >= done)
-                    speed = (cur - done) / 1048576.0 * 1000 / (now - lastPoll);
-                done = cur;
-                total = p.lengthTotal ? p.lengthTotal : p.length;
-                if (p.errorResult) {
-                    char m[32];
-                    snprintf(m, sizeof(m), "ERROR 0x%08X", (unsigned)p.errorResult);
-                    setName(m);
-                    gState = 4;
-                } else if (total && done >= total) {
-                    gState = 3;
-                    notify("download complete");
-                }
+            std::vector<unsigned char> ic;
+            {
+                std::lock_guard<std::mutex> lock(nameLock);
+                iconVer = gIconVer;
+                ic = gIcon;
             }
-            lastPoll = now;
+            if (icon) { SDL_DestroyTexture(icon); icon = nullptr; }
+            if (!ic.empty()) icon = pngTexture(r, ic, 340);
         }
+
         {   // لوحة التحميل ظاهرة دائمًا
-            std::string name;
-            { std::lock_guard<std::mutex> lock(nameLock); name = gName; }
-            static const char* labels[] = {"READY", "CHECKING", "DOWNLOADING", "DONE", "FAILED"};
-            double pct = state == 3 ? 100 : total ? done * 100.0 / total : 0;
+            std::string name = getName();
+            static const char* labels[] = {"READY", "CHECKING", "DOWNLOADING", "REGISTERING",
+                                           "INSTALLING", "DONE", "FAILED"};
+            int si = stage;
+            if (si < 0 || si > 6) si = 0;
+            unsigned long long done = gProgDone, total = gProgTotal;
+            double pct = state == 3 ? 100 : total ? done * 100.0 / (double)total : 0;
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
             if (pct - shown < 0.5) shown = pct;
@@ -6073,7 +7714,7 @@ int main(int, char**) {
             box(r, 146, 906, fill, 14, 0, 220, 90);
             if (state == 1 || state == 2)   // لمعة متحركة
                 box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
-            text(r, 530, 560, 5, state == 2 && paused ? "PAUSED" : labels[state]);
+            text(r, 530, 560, 5, state == 2 && paused ? "PAUSED" : labels[si]);
             if (state == 2) {
                 text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL");
                 if (!paused && now - lastMove > 15000)
@@ -6082,20 +7723,12 @@ int main(int, char**) {
             text(r, 530, 630, 16, std::to_string((int)shown) + "%");
             if (state == 0 || state == 2) {
                 char line[64];
-                snprintf(line, sizeof(line), "%.1f MB/S", speed);
+                snprintf(line, sizeof(line), "%.1f MB/S", gSpeedBps.load() / 1048576.0);
                 text(r, 530, 780, 5, line);
-                snprintf(line, sizeof(line), "%lu / %lu MB", done / 1048576, total / 1048576);
+                snprintf(line, sizeof(line), "%llu / %llu MB", done / 1048576ULL, total / 1048576ULL);
                 text(r, 530, 840, 4, line);
             }
         }
-        if (state == 2 && gReq > 0)
-            text(r, 140, 1020, 3, "REQ " + std::to_string((long long)gReq) +
-                 "  KB " + std::to_string((long long)gReqKb) +
-                 "  PHONE " + std::to_string((long long)gRx / 1048576) +
-                 "  PS4 " + std::to_string((long long)gTx / 1048576));
-        if (state == 2 && gReq > 0)
-            text(r, 530, 930, 3, "WAIT " + std::to_string((long long)gWaitMs / 1000) +
-                 " S  SEND " + std::to_string((long long)gSendMs / 1000) + " S");
         // قناة تلجرام تحت الباركود
         const int ty = qy + size + 4 * s + 36;
         telegramLogo(r, 1258, ty);
@@ -6111,8 +7744,6 @@ int main(int, char**) {
         SDL_RenderPresent(r);
         SDL_UpdateWindowSurface(win);
         Uint32 spent = SDL_GetTicks() - now;
-        // أثناء التحميل نرسم أقل حتى يبقى المعالج للشبكة
-        Uint32 target = gState == 2 ? 66 : 33;
-        SDL_Delay(spent < target ? target - spent : 1);
+        SDL_Delay(spent < 32 ? 33 - spent : 1);
     }
 }
