@@ -604,9 +604,12 @@ static std::string install(const std::string& url, long long size) {
 
     // أولاً: تحميل واحد في خلفية النظام. إذا فشل التسجيل نحمل الملف ثم نثبته
     int task = -1;
-    ret = regUrl ? regUrl(&params, &task) : -1;
+    // الرفع من الصفحة: نظام PS4 يسحب من التطبيق ببطء، فنحفظ الملف أولاً ثم نثبته
+    const std::string own = "http://" + localIp() + ":" + std::to_string(PORT) + "/f/";
+    const bool relayed = url.compare(0, own.size(), own) == 0;
+    ret = !relayed && regUrl ? regUrl(&params, &task) : -1;
     // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
-    if (ret && (unsigned)ret != 0x80990088u && regDebug) {
+    if (!relayed && ret && (unsigned)ret != 0x80990088u && regDebug) {
         task = -1;
         ret = regDebug(&params, &task);
         if (ret && (unsigned)ret != 0x80990088u) {
@@ -617,7 +620,7 @@ static std::string install(const std::string& url, long long size) {
         }
     }
     if (ret && (unsigned)ret != 0x80990088u) {
-        notify(hexError("url register", ret).c_str());
+        if (!relayed) notify(hexError("url register", ret).c_str());
         static std::string file;
         file = std::string("/user/data/xkps_") + contentId + ".pkg";
         std::string got = downloadFile(url, size, file);
@@ -5921,7 +5924,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v18");
+    notify("1 start v19");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
