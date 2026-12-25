@@ -716,6 +716,8 @@ static std::mutex relayLock;
 static std::deque<std::shared_ptr<Job>> jobs;
 static int relayId = 0, jobSeq = 0;
 static long long relaySize = 0;
+// عدادات التشخيص: عدد طلبات PS4، حجم آخر طلب، ما وصل من الموبايل، ما أُرسل للنظام
+static std::atomic<long long> gReq(0), gReqKb(0), gRx(0), gTx(0);
 
 static bool sendAll(int c, const char* p, size_t n) {
     while (n) {
@@ -739,18 +741,24 @@ static long long number(const std::string& req, const char* key) {
     return a == std::string::npos ? -1 : strtoll(req.c_str() + a + strlen(key), nullptr, 10);
 }
 
-static std::shared_ptr<Job> addJob(long long off, long long len) {
-    std::shared_ptr<Job> j(new Job{off, len, 0, 0, false, {}});
-    std::lock_guard<std::mutex> lock(relayLock);
-    j->seq = ++jobSeq;
+// ذاكرة مؤقتة لآخر الأجزاء: طلبات PS4 الصغيرة أو المتوازية تأخذ منها مباشرة
+static const size_t CACHE = 12;
+static std::shared_ptr<Job> getJob(long long off) {   // relayLock مقفول
+    for (size_t i = 0; i < jobs.size(); i++)
+        if (jobs[i]->off == off) {
+            std::shared_ptr<Job> j = jobs[i];
+            jobs.erase(jobs.begin() + i);
+            jobs.push_back(j);
+            return j;
+        }
+    // نحذف أقدم جزء مكتمل فقط، ولا نرمي جزءاً ما زال يُرفع
+    for (size_t i = 0; jobs.size() >= CACHE && i < jobs.size();)
+        if (jobs[i]->done) jobs.erase(jobs.begin() + i);
+        else i++;
+    long long len = relaySize - off < CHUNK ? relaySize - off : CHUNK;
+    std::shared_ptr<Job> j(new Job{off, len, ++jobSeq, 0, false, {}});
     jobs.push_back(j);
     return j;
-}
-
-static void dropJob(const std::shared_ptr<Job>& j) {
-    std::lock_guard<std::mutex> lock(relayLock);
-    for (size_t i = 0; i < jobs.size(); i++)
-        if (jobs[i] == j) { jobs.erase(jobs.begin() + i); break; }
 }
 
 // طلبات نظام PS4 على الملف (Range)
@@ -780,33 +788,31 @@ static void serveFile(int c, const std::string& req) {
     h += "Connection: close\r\n\r\n";
     if (!sendAll(c, h.data(), h.size()) || head) return;
 
-    // نطلب جزأين مقدماً حتى يبقى النقل مستمر
-    std::deque<std::shared_ptr<Job>> mine;
-    long long ask = from;
-    for (;;) {
-        while (mine.size() < 6 && ask <= to) {
-            long long len = to - ask + 1 < CHUNK ? to - ask + 1 : CHUNK;
-            mine.push_back(addJob(ask, len));
-            ask += len;
-        }
-        if (mine.empty()) break;
-        std::shared_ptr<Job> j = mine.front();
+    gReq++;
+    gReqKb = (to - from + 1) / 1024;
+    for (long long pos = from; pos <= to;) {
+        long long base = pos / CHUNK * CHUNK;
+        std::shared_ptr<Job> j;
         bool ready = false;
         time_t start = time(nullptr);
         while (!ready && time(nullptr) - start < 900) {
             {
                 std::lock_guard<std::mutex> lock(relayLock);
-                if (id != relayId) break;
+                if (id != relayId) return;
+                // الجزء المطلوب أولاً ثم ثلاثة بعده
+                j = getJob(base);
                 ready = j->done;
+                for (int k = 1; k <= 3 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
             }
             if (!ready) usleep(2000);
         }
-        if (!ready) break;
-        if (!sendAll(c, j->data.data(), j->data.size())) break;
-        mine.pop_front();
-        dropJob(j);
+        if (!ready) return;
+        long long skip = pos - base, n = j->len - skip;
+        if (n > to - pos + 1) n = to - pos + 1;
+        if (!sendAll(c, j->data.data() + skip, n)) return;
+        gTx += n;
+        pos += n;
     }
-    for (size_t i = 0; i < mine.size(); i++) dropJob(mine[i]);
 }
 
 // الموبايل يبدأ ملف جديد
@@ -828,6 +834,7 @@ static void startRelay(int c, const std::string& req) {
         id = ++relayId;
         relaySize = size;
         jobs.clear();
+        gReq = gReqKb = gRx = gTx = 0;
         queue.push_back("http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
                         std::to_string(id) + "/" + name);
     }
@@ -894,6 +901,7 @@ static void takePart(int c, const std::string& req) {
             if (id == relayId && jobs[i]->seq == seq && jobs[i]->len == len && !jobs[i]->done) {
                 jobs[i]->data.swap(data);
                 jobs[i]->done = true;
+                gRx += len;
             }
     }
     reply(c, "200 OK", "ok");
@@ -960,9 +968,9 @@ static void handle(int c) {
         "try{var r=await fetch('/start?size='+x.size+'&name='+encodeURIComponent(x.name),{method:'POST'});"
         "var id=await r.text();if(!r.ok){s.textContent=id;b.disabled=false;return}"
         "s.textContent='التثبيت على PS4 مباشرة، خلي هذه الصفحة مفتوحة';window.onbeforeunload=function(){return true};"
-        "async function w(){var errors=0;while(!end){try{var t=await(await fetch('/want?id='+id)).text();errors=0;"
+        "var sent=0,t0=Date.now();async function w(){var errors=0;while(!end){try{var t=await(await fetch('/want?id='+id)).text();errors=0;"
         "if(t=='done'||t=='fail'){end=t;break}if(t=='wait')continue;var p=t.split(' ').map(Number);"
-        "await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:x.slice(p[1],p[1]+p[2])})}"
+        "await fetch('/chunk?id='+id+'&seq='+p[0],{method:'POST',body:x.slice(p[1],p[1]+p[2])});sent+=p[2];s.textContent='سرعة إرسال الموبايل: '+(sent/1048576/((Date.now()-t0)/1000)).toFixed(2)+' MB/s - خلي الصفحة مفتوحة'}"
         "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
         "await Promise.all([w(),w(),w(),w()]);window.onbeforeunload=null;"
         "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
@@ -6033,6 +6041,11 @@ int main(int, char**) {
                 text(r, 530, 840, 4, line);
             }
         }
+        if (state == 2 && gReq > 0)
+            text(r, 140, 1020, 3, "REQ " + std::to_string((long long)gReq) +
+                 "  KB " + std::to_string((long long)gReqKb) +
+                 "  PHONE " + std::to_string((long long)gRx / 1048576) +
+                 "  PS4 " + std::to_string((long long)gTx / 1048576));
         // قناة تلجرام تحت الباركود
         const int ty = qy + size + 4 * s + 36;
         telegramLogo(r, 1258, ty);
