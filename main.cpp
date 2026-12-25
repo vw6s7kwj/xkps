@@ -178,7 +178,7 @@ static int startServer() {
     if (s < 0) return -1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     // مخازن كبيرة قبل listen حتى ترثها كل الاتصالات (أساس السرعة)
-    int window = 1024 * 1024;
+    int window = 2 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
@@ -607,7 +607,6 @@ static std::string install(const std::string& url, long long size) {
     ret = regUrl ? regUrl(&params, &task) : -1;
     // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
     if (ret && (unsigned)ret != 0x80990088u && regDebug) {
-        notify(hexError("direct register", ret).c_str());
         task = -1;
         ret = regDebug(&params, &task);
         if (ret && (unsigned)ret != 0x80990088u) {
@@ -707,7 +706,7 @@ static void checker() {
 
 // ===== تثبيت مباشر من الموبايل (بدون حفظ الملف على PS4) =====
 // PS4 يطلب جزء من الملف، والصفحة على الموبايل ترسله، فيمر مباشرة إلى التثبيت
-static const long long CHUNK = 2 * 1024 * 1024;
+static const long long CHUNK = 4 * 1024 * 1024;
 struct Job {
     long long off, len;
     int seq;
@@ -752,7 +751,7 @@ static long long number(const std::string& req, const char* key) {
 }
 
 // ذاكرة مؤقتة لآخر الأجزاء: طلبات PS4 الصغيرة أو المتوازية تأخذ منها مباشرة
-static const size_t CACHE = 12;
+static const size_t CACHE = 10;
 static std::shared_ptr<Job> getJob(long long off) {   // relayLock مقفول
     for (size_t i = 0; i < jobs.size(); i++)
         if (jobs[i]->off == off) {
@@ -818,7 +817,7 @@ static void serveFile(int c, const std::string& req) {
                 j = getJob(base);
                 j->urgent = true;
                 ready = j->done;
-                for (int k = 1; k <= 1 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
+                for (int k = 1; k <= 6 && base + k * CHUNK < total; k++) getJob(base + k * CHUNK);
             }
             if (!ready) usleep(2000);
         }
@@ -1018,7 +1017,7 @@ static void handle(int c) {
         "tw+=a1-a0;tr+=a2-a1;ts+=a3-a2;sent+=p[2];var mb=sent/1048576;"
         "s.textContent='قراءة: '+(mb*1000/Math.max(tr,1)).toFixed(2)+' MB/s | إرسال: '+(mb*1000/Math.max(ts,1)).toFixed(2)+' MB/s | انتظار PS4: '+Math.round(100*tw/Math.max(tw+tr+ts,1))+'% - خلي الصفحة مفتوحة'}"
         "catch(e){if(++errors>60){end='lost';break}await new Promise(function(o){setTimeout(o,1000)})}}}"
-        "await Promise.all([w(),w(),w(),w()]);window.onbeforeunload=null;"
+        "await Promise.all([w(),w(),w(),w(),w()]);window.onbeforeunload=null;"
         "s.textContent=end=='done'?'اكتمل ✔':end=='lost'?'انقطع الاتصال':'توقف، شوف شاشة PS4'"
         "}catch(e){s.textContent='تعذر الاتصال'}a.close();b.disabled=false}</script>";
     send(c, page.data(), page.size(), 0);
@@ -5866,12 +5865,12 @@ static void videoOpen(SDL_Renderer* r) {
 }
 
 // يرجع false إذا ما في فيديو جاهز، فتظهر الخلفية القديمة
-static bool videoDraw(SDL_Renderer* r, Uint32 now) {
+static bool videoDraw(SDL_Renderer* r, Uint32 now, bool freeze) {
     if (!videoTex) return false;
     static Uint32 last = 0;
     static bool have = false;
     long seq = nextShow;
-    if ((!have || now - last >= 1000 / VFPS) && slotReady[seq % SLOTS] == seq) {
+    if (!freeze && (!have || now - last >= 1000 / VFPS) && slotReady[seq % SLOTS] == seq) {
         SDL_UpdateTexture(videoTex, nullptr, slotPix[seq % SLOTS].data(), VW * 4);
         nextShow = seq + 1;
         // توقيت ثابت حتى لا تتقطع الحركة
@@ -5922,7 +5921,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v16");
+    notify("1 start v18");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -5975,9 +5974,8 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
         frame++;
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        if (gState == 2) {
-            // خلفية سوداء أثناء التحميل
-        } else if (xkmedia::videoDraw(r, now)) {
+        // أثناء التحميل نثبّت آخر صورة من الفيديو حتى لا يأخذ من المعالج
+        if (xkmedia::videoDraw(r, now, gState == 2)) {
             // الفيديو هو الخلفية
         } else if (covers.empty()) {
             for (int i = 0; i < 120; i++) {
@@ -6110,6 +6108,8 @@ int main(int, char**) {
         SDL_RenderPresent(r);
         SDL_UpdateWindowSurface(win);
         Uint32 spent = SDL_GetTicks() - now;
-        SDL_Delay(spent < 32 ? 33 - spent : 1);
+        // أثناء التحميل نرسم أقل حتى يبقى المعالج للشبكة
+        Uint32 target = gState == 2 ? 66 : 33;
+        SDL_Delay(spent < target ? target - spent : 1);
     }
 }
