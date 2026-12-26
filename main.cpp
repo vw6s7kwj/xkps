@@ -330,7 +330,7 @@ static int createTemplateRaw() {
     int t = pCreateTemplate(hLib, "XKPS", 2, 1);
     if (t < 0) return -1;
     if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
-    if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
+    if (pSetAutoRedirect) pSetAutoRedirect(t, 0);   // التطبيق يتبع 301/302 بنفسه ليعرف أن الرابط تحويل
     if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
     if (pSetRecvTimeout) pSetRecvTimeout(t, 30u * 1000u * 1000u);
     if (pSetConnTimeout) pSetConnTimeout(t, 15u * 1000u * 1000u);
@@ -373,7 +373,7 @@ static int makeHttpTemplate() {
         hLib = lib;
     }
     if (hTemplate < 0) hTemplate = createTemplateRaw();
-    return createTemplateRaw();
+    return hTemplate;
 }
 
 static bool httpInit() {
@@ -479,6 +479,19 @@ static std::string request(const std::string& url, int method, long long* size,
     return "OK";
 }
 
+// نفس الطلب مع 3 محاولات (لباقي الطلبات بعد ترويسة checkLink)
+static std::string requestRetry(const std::string& url, int method, long long* size,
+                                unsigned char* out, size_t want,
+                                unsigned long long from = 0, int tries = 3) {
+    std::string r = "connect failed";
+    for (int i = 0; i < tries; i++) {
+        r = request(url, method, size, out, want, from);
+        if (r == "OK") return r;
+        usleep(250000);
+    }
+    return r;
+}
+
 static unsigned int be32(const unsigned char* p);
 static unsigned int le32(const unsigned char* p);
 
@@ -492,6 +505,10 @@ struct LinkCheck {
     std::string contentType;
     int code = 0;
     std::string error;
+    bool redirected = false;      // مرّ الرابط بتحويل 301/302 أو عبر صفحة ويب
+    int hops = 0;
+    unsigned char head[4096];     // أول 4096 بايت تُمرَّر إلى install() بدل طلبها ثانية
+    size_t headLen = 0;
 };
 
 static std::string fileNameFromUrl(const std::string& url) {
@@ -660,6 +677,8 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
             std::string loc;
             if (headerValue(headers, "location", loc) && !loc.empty()) {
                 cur = resolveAgainst(cur, trimStr(loc));
+                info.redirected = true;
+                info.hops = hop + 1;
                 continue;
             }
         }
@@ -670,7 +689,7 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
         if (code == 416 || code == 400) {
             // بعض الخوادم ترفض Range على الملفات الصغيرة: نعيد بدون Range
             got = 0; len = -1; headers.clear(); err.clear();
-            code = httpRequestEx(cur, -1, 0, head, 1024, 0, &len, &got, &headers, &err);
+            code = httpRequestEx(cur, -1, 0, head, sizeof(head), 0, &len, &got, &headers, &err);
             if (code < 100) {
                 info.error = "تعذر الاتصال بالخادم — تحقق من الرابط والإنترنت";
                 return false;
@@ -704,6 +723,8 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
             auto cands = extractCandidates(body, cur);
             if (!cands.empty()) {
                 cur = cands[0];
+                info.redirected = true;
+                info.hops = hop + 1;
                 continue;
             }
             std::string lowBody = toLowerStr(body);
@@ -757,6 +778,12 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
         info.rangeOk = (code == 206);
         info.url = cur;
         info.contentType = ct;
+        info.hops = hop;
+        {
+            size_t cp = got > sizeof(info.head) ? sizeof(info.head) : got;
+            memcpy(info.head, head, cp);
+            info.headLen = cp;
+        }
         std::string disp, fn;
         if (headerValue(headers, "content-disposition", disp)) fn = filenameFromDisposition(disp);
         if (fn.empty()) fn = fileNameFromUrl(cur);
@@ -770,7 +797,7 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
 }
 
 static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
-    return request(url, 0, nullptr, out, 4096) == "OK";
+    return requestRetry(url, 0, nullptr, out, 4096) == "OK";
 }
 
 static int loadModule(const char* file) {
@@ -813,8 +840,12 @@ static int loadInternal(uint32_t id, const char* name) {
             alignas(8) unsigned char m[0x160] = {};
             size_t len = sizeof(m);
             memcpy(m, &len, sizeof(len));
-            if (info(handles[i], m) == 0 && strstr((const char*)m + 8, name))
-                return handles[i];
+            if (info(handles[i], m) == 0) {
+                char nm[257];
+                memcpy(nm, (const char*)m + 8, 256);
+                nm[256] = 0;
+                if (strstr(nm, name)) return handles[i];
+            }
         }
     return loadModule((std::string(name) + ".sprx").c_str());
 }
@@ -831,13 +862,13 @@ static std::string pkgTitle(const std::string& url, const unsigned char* h) {
     static unsigned char t[8192], f[4096];
     unsigned int count = be32(h + 0x10), table = be32(h + 0x18);
     if (count == 0 || count > 256) return "";
-    if (request(url, 0, nullptr, t, count * 32, table) != "OK") return "";
+    if (requestRetry(url, 0, nullptr, t, count * 32, table) != "OK") return "";
     for (unsigned int i = 0; i < count; i++) {
         const unsigned char* e = t + i * 32;
         if (be32(e) != 0x1000) continue;
         unsigned int off = be32(e + 16), len = be32(e + 20);
         if (len < 20 || len > sizeof(f)) return "";
-        if (request(url, 0, nullptr, f, len, off) != "OK" || memcmp(f, "\0PSF", 4) != 0) return "";
+        if (requestRetry(url, 0, nullptr, f, len, off) != "OK" || memcmp(f, "\0PSF", 4) != 0) return "";
         unsigned int keys = le32(f + 8), data = le32(f + 12), n = le32(f + 16);
         for (unsigned int k = 0; k < n && 20 + (k + 1) * 16 <= len; k++) {
             const unsigned char* x = f + 20 + k * 16;
@@ -853,14 +884,14 @@ static void loadIcon(const std::string& url, const unsigned char* h) {
     static unsigned char t[8192];
     unsigned int count = be32(h + 0x10), table = be32(h + 0x18);
     if (count == 0 || count > 256) return;
-    if (request(url, 0, nullptr, t, count * 32, table) != "OK") return;
+    if (requestRetry(url, 0, nullptr, t, count * 32, table) != "OK") return;
     for (unsigned int i = 0; i < count; i++) {
         const unsigned char* e = t + i * 32;
         if (be32(e) != 0x1200) continue;
         unsigned int off = be32(e + 16), len = be32(e + 20);
         if (len == 0 || len > 2 * 1024 * 1024) return;
         std::vector<unsigned char> d(len);
-        if (request(url, 0, nullptr, d.data(), len, off) == "OK") setIcon(d);
+        if (requestRetry(url, 0, nullptr, d.data(), len, off) == "OK") setIcon(d);
         return;
     }
 }
@@ -1016,7 +1047,7 @@ static std::string downloadSingle(const std::string& url, long long size, const 
     }
     free(buf);
     close(wfd);
-    if (pDelTemplate) pDelTemplate(tmpl);
+    if (pDelTemplate && tmpl != hTemplate) pDelTemplate(tmpl);
     if (gDlCancel) return "download: cancelled";
     if (result != "OK") return dlFailAr("تعذر تحميل الملف — تحقق من الاتصال واضغط إعادة المحاولة", result);
     return result;
@@ -1195,7 +1226,7 @@ static std::string downloadFile(const std::string& url, long long size, const st
                 }
                 free(buf);
                 close(wfd);
-                if (pDelTemplate) pDelTemplate(tmpl);
+                if (pDelTemplate && tmpl != hTemplate) pDelTemplate(tmpl);
             });
         }
         for (auto& t : threads) t.join();
@@ -1210,25 +1241,71 @@ static std::string downloadFile(const std::string& url, long long size, const st
     return "OK";
 }
 
+static int setProxySource(const std::string& url, long long size);
+static void clearProxySource();
+
 struct OrbisBgftDownloadParamEx {
     OrbisBgftDownloadParam params;
     unsigned int slot;
 };
 
-// يحمل الملف ثم يسجّل تثبيته من ذاكرة الجهاز (BGFT الرسمي)
-static std::string install(const std::string& url, long long size, bool rangeOk) {
+// يبني ملف وصف التنزيل (manifest) الذي يقرأه نظام PS4
+static void setManifest(const std::string& pieceUrl, long long size, const char* digest) {
+    std::lock_guard<std::mutex> lock(manifestLock);
+    std::string n = std::to_string(size);
+    manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
+               "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + pieceUrl +
+               "\",\"fileOffset\":0,\"fileSize\":" + n +
+               ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
+}
+
+// البحث عن أول اسم دالة متاح من بين عدة أسماء (تختلف بين إصدارات النظام)
+template <typename F>
+static bool symbolAny(int module, const char* a, const char* b, const char* c, F& fn) {
+    if (module <= 0) return false;
+    if (a && symbol(module, a, fn)) return true;
+    if (b && symbol(module, b, fn)) return true;
+    if (c && symbol(module, c, fn)) return true;
+    return false;
+}
+
+// تثبيت عبر BGFT فقط: تحميل واحد في خلفية النظام — لا تحميل داخل التطبيق ولا حفظ في /user/data
+static std::string install(const std::string& url, long long size, bool rangeOk,
+                           const unsigned char* headIn, size_t headInLen, bool redirected) {
+    (void)rangeOk;
     gAlreadyInstalled = false;
     setError("");
     gStage = 3;
+    notify("I1 install start");
+
+    // الترويسة تأتي جاهزة من checkLink (أول 4096 بايت) — لا نطلبها مرة ثانية
     static unsigned char h[4096];
-    if (!readPkgHeader(url, h)) return dlFailAr("تعذر قراءة ترويسة الملف — تحقق من الرابط", "install: cannot read PKG header");
+    memset(h, 0, sizeof(h));
+    size_t have = headIn ? (headInLen > sizeof(h) ? sizeof(h) : headInLen) : 0;
+    if (have) memcpy(h, headIn, have);
+    if (have < 4 || memcmp(h, "\x7f" "CNT", 4) != 0) {
+        notify("I1b header missing - refetch x3");
+        bool okHead = false;
+        for (int i = 0; i < 3 && !okHead; i++) {
+            memset(h, 0, sizeof(h));
+            okHead = readPkgHeader(url, h);
+            if (!okHead) usleep(300000);
+        }
+        if (!okHead) return dlFailAr("تعذر قراءة ترويسة الملف — تحقق من الرابط", "install: cannot read PKG header");
+    }
+    notify("I2 header ok");
     if (memcmp(h, "\x7f" "CNT", 4) != 0) return dlFailAr("الملف ليس ملف PKG صالحاً", "install: not a PKG file");
     if (size <= 0) size = ((long long)be32(h + 0x430) << 32) | be32(h + 0x434);
     if (size <= 0) return dlFailAr("تعذر تحديد حجم الملف", "install: unknown size");
     gProgTotal = (unsigned long long)size;
+
+    notify("I3 title");
     std::string name = pkgTitle(url, h);
     if (!name.empty()) setName(name);
+    notify("I4 icon");
     loadIcon(url, h);
+    notify("I5 fields");
+
     int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
     if (type != 0x1A) return dlFailAr("نوع الملف غير مدعوم — التطبيقات والألعاب (GD) فقط", "install: only apps and games (GD) for now");
     static char contentId[37], title[37];
@@ -1244,16 +1321,11 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
         if (c == '"' || c == '\\') return dlFailAr("الرابط يحتوي رموزاً غير صالحة", "install: bad characters in link");
         safeUrl += c;
     }
-    {
-        std::lock_guard<std::mutex> lock(manifestLock);
-        std::string n = std::to_string(size);
-        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
-                   "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safeUrl +
-                   "\",\"fileOffset\":0,\"fileSize\":" + n +
-                   ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
-    }
 
+    notify("I6 jailbreak");
     if (!jailbreak()) return dlFailAr("تعذر فتح الصلاحيات — تأكد من تفعيل GoldHEN", "install: GoldHEN jailbreak failed");
+
+    notify("I7 modules");
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
     if (util <= 0) return dlFailAr("خدمة تثبيت التطبيقات في النظام غير متاحة", hexError("load AppInstUtil", util));
     int bgft = loadInternal(0x8000002A, "libSceBgft");
@@ -1261,39 +1333,46 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     int users = loadModule("libSceUserService.sprx");
     if (users <= 0) return dlFailAr("تعذر تحميل خدمة المستخدم", hexError("load UserService", users));
 
+    notify("I8 symbols");
     int (*appInit)() = nullptr;
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
     int (*reg)(OrbisBgftDownloadParamEx*, int*) = nullptr;
     int (*start)(int) = nullptr;
     int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
-    symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
     int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
-    symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug);
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
-        !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
-        !symbol(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", reg) ||
-        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) ||
+        !symbolAny(bgft, "sceBgftServiceInit", "sceBgftServiceIntInit", "sceBgftInitialize", bgftInit) ||
+        !symbolAny(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx",
+                   "sceBgftServiceDownloadRegisterTaskByStorageEx",
+                   "sceBgftDownloadRegisterTaskByStorageEx", reg) ||
+        !symbolAny(bgft, "sceBgftServiceIntDownloadRegisterTask",
+                   "sceBgftServiceDownloadRegisterTask", "sceBgftDownloadRegisterTask", regUrl) ||
+        !symbolAny(bgft, "sceBgftServiceIntDownloadStartTask",
+                   "sceBgftServiceDownloadStartTask", "sceBgftDownloadStartTask", start) ||
         !symbol(users, "sceUserServiceInitialize", userInit) ||
         !symbol(users, "sceUserServiceGetForegroundUser", getUser))
         return dlFailAr("دوال النظام المطلوبة غير متاحة — تأكد من تحديث GoldHEN", "install: missing system function");
+    symbolAny(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", "sceBgftDebugDownloadRegisterPkg", nullptr, regDebug);
 
+    notify("I9 bgft init");
     static bool ready = false;
     static OrbisBgftInitParams init;
     if (!ready) {
-        int ret = appInit();
-        if (ret) return dlFailAr("فشل تهيئة خدمة التثبيت في النظام", hexError("AppInstUtil init", ret));
+        int r0 = appInit();
+        if (r0) return dlFailAr("فشل تهيئة خدمة التثبيت في النظام", hexError("AppInstUtil init", r0));
         memset(&init, 0, sizeof(init));
         init.heapSize = 1024 * 1024;
         init.heap = static_cast<decltype(init.heap)>(calloc(1, 1024 * 1024));
         if (!init.heap) return dlFailAr("الذاكرة غير كافية لخدمة التثبيت", "install: heap");
-        ret = bgftInit(&init);
-        if (ret) return dlFailAr("فشل تهيئة خدمة BGFT", hexError("Bgft init", ret));
+        r0 = bgftInit(&init);
+        if (r0) return dlFailAr("فشل تهيئة خدمة BGFT", hexError("Bgft init", r0));
         userInit(nullptr);   // قد يكون مهيأ من قبل
         ready = true;
     }
 
+    notify("I10 user");
     int user = 0;
     int ret = getUser(&user);
     if (ret) {                      // نعيد التهيئة ونجرب مرة ثانية
@@ -1307,21 +1386,25 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     }
     if (ret) return dlFailAr("تعذر تحديد المستخدم الحالي على PS4", hexError("get user", ret));
 
+    notify("I11 params");
     OrbisBgftDownloadParamEx ex;
     memset(&ex, 0, sizeof(ex));
     OrbisBgftDownloadParam& params = ex.params;
+    static char urlBuf[600], nameBuf[600];
+    std::string shownName = name.empty() ? std::string(title) : name;
+    snprintf(nameBuf, sizeof(nameBuf), "%s", shownName.c_str());
+    std::string origin = "http://" + localIp() + ":" + std::to_string(PORT);
+    std::string manifestUrl = origin + "/m.json";
+    snprintf(urlBuf, sizeof(urlBuf), "%s", manifestUrl.c_str());
+
     params.entitlementType = 5;
     params.userId = user;
     params.id = contentId;
-    static std::string link;
-    link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
-    params.contentUrl = link.c_str();
+    params.contentUrl = urlBuf;
     params.contentExUrl = "";
     params.skuId = "";
     params.releaseDate = "";
-    static std::string shownName;
-    shownName = name.empty() ? std::string(title) : name;
-    params.contentName = shownName.c_str();
+    params.contentName = nameBuf;
     params.iconPath = "";
     params.playgoScenarioId = "0";
     params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
@@ -1329,63 +1412,120 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     params.packageSubType = "";
     params.packageSize = (unsigned long)size;
 
-    // أولاً: تحميل واحد في خلفية النظام (BGFT). إذا فشل التسجيل نحمل الملف ثم نثبته
+    // وسيط محلي: BGFT يطلب من http://IP-PS4 والتطبيق يمرّر نفس الـ Range بدون حفظ
+    std::string fn = fileNameFromUrl(url), safeName;
+    for (char c : fn) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '-' || c == '_') safeName += c;
+        else safeName += '_';
+    }
+    if (safeName.empty()) safeName = "game.pkg";
+    int proxyId = setProxySource(url, size);
+    std::string proxyUrl = origin + "/p/" + std::to_string(proxyId) + "/" + safeName;
+
     gMode = (url.find("/f/") != std::string::npos) ? 2 : 1;
     gStage = 3;
+
     int task = -1;
-    ret = regUrl ? regUrl(&params, &task) : -1;
-    // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
-    if (ret && (unsigned)ret != 0x80990088u && regDebug) {
-        notify(hexError("direct register", ret).c_str());
-        task = -1;
-        ret = regDebug(&params, &task);
-        if (ret && (unsigned)ret != 0x80990088u) {
-            notify(hexError("debug register", ret).c_str());
-            params.contentUrl = url.c_str();
-            task = -1;
-            ret = regDebug(&params, &task);
+    unsigned int cA1 = 0xFFFFFFFFu, cA2 = 0xFFFFFFFFu;
+    unsigned int cB1 = 0xFFFFFFFFu, cB2 = 0xFFFFFFFFu, cB3 = 0xFFFFFFFFu;
+    bool already = false;
+
+    // إذا كانت هناك مهمة قائمة في خلفية النظام لنفس المحتوى نستكملها بدل تسجيل جديدة
+    {
+        int (*findTask)(const char*, int, int*) = nullptr;
+        if (symbolAny(bgft, "sceBgftServiceDownloadFindTaskByContentId",
+                      "sceBgftServiceIntDownloadFindTaskByContentId", nullptr, findTask)) {
+            int existing = -1;
+            if (findTask(contentId, 6, &existing) == 0 && existing >= 0) {
+                task = existing;
+                notify("I11b resume existing task");
+            }
         }
     }
-    if (ret && (unsigned)ret != 0x80990088u) {
-        notify(hexError("url register", ret).c_str());
-        static std::string file;
-        file = std::string("/user/data/xkps_") + contentId + ".pkg";
-        gMode = 3;
-        gStage = 2;
-        std::string got = downloadFile(url, size, file, rangeOk);
-        if (got != "OK") return got;
-        params.contentUrl = file.c_str();
+    bool resumed = task >= 0;
+
+    // كل محاولة تسجيل تُبلَّغ برمز الخطأ الخاص بها
+    auto attempt = [&](const char* tag, bool proxyPiece, int which, unsigned int& code) -> bool {
+        if (proxyPiece) setManifest(proxyUrl, size, digest);
+        else setManifest(safeUrl, size, digest);
         task = -1;
-        ret = reg(&ex, &task);
+        int r = -1;
+        if (which == 1) r = reg ? reg(&ex, &task) : -1;
+        else if (which == 2) r = regUrl ? regUrl(&params, &task) : -1;
+        else r = regDebug ? regDebug(&params, &task) : -1;
+        code = (unsigned)r;
+        char m[96];
+        snprintf(m, sizeof(m), "I12 %s %d: 0x%08X", tag, which, code);
+        notify(m);
+        if ((unsigned)r == 0x80990088u) { already = true; gAlreadyInstalled = true; return true; }
+        return r == 0 && task >= 0;
+    };
+
+    bool https = toLowerStr(url).compare(0, 8, "https://") == 0;
+    bool useProxy = https || redirected;
+    notify(useProxy ? "I12 mode=proxy (https/redirect)" : "I12 mode=direct");
+
+    bool ok = resumed;
+    if (!ok && !useProxy) {
+        if (attempt("direct", false, 1, cA1)) ok = true;
+        if (!ok && !already && attempt("direct", false, 2, cA2)) ok = true;
     }
-    if ((unsigned)ret == 0x80990088u) {
-        gAlreadyInstalled = true;
+    if (!ok && !already) {
+        if (attempt("proxy", true, 1, cB1)) ok = true;
+        if (!ok && !already && attempt("proxy", true, 2, cB2)) ok = true;
+        if (!ok && !already && attempt("proxy", true, 3, cB3)) ok = true;
+    }
+
+    if (gAlreadyInstalled) {
+        clearProxySource();
         gStage = 5;
         gState = 3;
         gProgDone = (unsigned long long)size;
         setError("");
         return "installed already";
     }
-    if (ret) {
-        char m[128];
-        snprintf(m, sizeof(m), "فشل تسجيل التثبيت في النظام (0x%08X)", (unsigned)ret);
-        return dlFailAr(m, hexError("register", ret));
+    if (!ok) {
+        clearProxySource();
+        char m[400];
+        snprintf(m, sizeof(m),
+                 "رفض BGFT التسجيل: A1=0x%08X A2=0x%08X B1=0x%08X B2=0x%08X B3=0x%08X",
+                 cA1, cA2, cB1, cB2, cB3);
+        return dlFailAr(m, "install: BGFT registration refused");
     }
+
+    notify("I13 start task");
     ret = start(task);
     if (ret) {
-        char m[128];
-        snprintf(m, sizeof(m), "فشل بدء التثبيت في النظام (0x%08X)", (unsigned)ret);
-        return dlFailAr(m, hexError("start", ret));
+        if (resumed) {
+            char m[96];
+            snprintf(m, sizeof(m), "I13 start 0x%08X (resumed)", (unsigned)ret);
+            notify(m);
+            ret = 0;
+        } else {
+            clearProxySource();
+            char m[128];
+            snprintf(m, sizeof(m), "فشل بدء التثبيت في النظام (0x%08X)", (unsigned)ret);
+            return dlFailAr(m, hexError("start", ret));
+        }
     }
-    if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
-        symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
-    auto pick = [bgft](const char* a, const char* b, int (*&fn)(int)) {
-        if (!symbol(bgft, a, fn)) symbol(bgft, b, fn);
-    };
-    pick("sceBgftServiceDownloadPauseTask", "sceBgftServiceIntDownloadPauseTask", gPause);
-    pick("sceBgftServiceDownloadResumeTask", "sceBgftServiceIntDownloadResumeTask", gResume);
-    pick("sceBgftServiceDownloadStopTask", "sceBgftServiceIntDownloadStopTask", gStop);
-    pick("sceBgftServiceDownloadUnregisterTask", "sceBgftServiceIntDownloadUnregisterTask", gRemove);
+
+    notify("I14 progress fns");
+    if (!symbolAny(bgft, "sceBgftServiceDownloadGetProgress",
+                   "sceBgftServiceIntDownloadGetProgress", "sceBgftDownloadGetProgress", gProgress)) {
+        gProgress = nullptr;
+        notify("warn: no bgft progress symbol");
+    }
+    if (!symbolAny(bgft, "sceBgftServiceDownloadPauseTask", "sceBgftServiceIntDownloadPauseTask",
+                   "sceBgftDownloadPauseTask", gPause)) gPause = nullptr;
+    if (!symbolAny(bgft, "sceBgftServiceDownloadResumeTask", "sceBgftServiceIntDownloadResumeTask",
+                   "sceBgftDownloadResumeTask", gResume)) gResume = nullptr;
+    if (!symbolAny(bgft, "sceBgftServiceDownloadStopTask", "sceBgftServiceIntDownloadStopTask",
+                   "sceBgftDownloadStopTask", gStop)) gStop = nullptr;
+    if (!symbolAny(bgft, "sceBgftServiceIntDownloadUnregisterTask",
+                   "sceBgftServiceDownloadUnregisterTask", "sceBgftDownloadUnregisterTask", gRemove))
+        gRemove = nullptr;
+
     gTask = task;
     gStage = 4;
     return "install started - check Notifications";
@@ -1504,6 +1644,7 @@ static std::string statusJson();
 static bool taskPause();
 static bool taskResume();
 static void apiCancel();
+static void clearProxySource();
 
 static void writeStateNow() {
     std::string url;
@@ -1666,7 +1807,7 @@ static void checker() {
             std::string note = "OK " + info.fileName.substr(0, 80) + " - " +
                                std::to_string(info.size / 1048576) + " MB";
             notify(note.c_str());
-            std::string answer = install(url, info.size, info.rangeOk);
+            std::string answer = install(url, info.size, info.rangeOk, info.head, info.headLen, info.redirected);
             notify(answer.c_str());
             if (gCancelGen != myGen) { gDone++; continue; }
             if (gAlreadyInstalled) {
@@ -1725,7 +1866,10 @@ static void monitor() {
         if (task >= 0 && state == 2 && gProgress && !pausedNow) {
             BgftProgress p;
             memset(&p, 0, sizeof(p));
-            if (gProgress(task, &p) == 0) {
+            unsigned char raw[256];
+            memset(raw, 0, sizeof(raw));   // حماية من أي فرق في حجم البنية بين إصدارات النظام
+            if (gProgress(task, reinterpret_cast<BgftProgress*>(raw)) == 0) {
+                memcpy(&p, raw, sizeof(p));
                 unsigned long long cur = p.lengthTotal ? p.transferredTotal : p.transferred;
                 unsigned long long len = p.lengthTotal ? p.lengthTotal : p.length;
                 if (cur > gProgDone) gProgDone = cur;
@@ -1793,6 +1937,7 @@ static void apiCancel() {
         if (gStop) gStop(task);
         if (gRemove) gRemove(task);
     }
+    clearProxySource();
     if (gMode == 3) { gDlCancel = true; gDlPause = false; }
     {
         std::lock_guard<std::mutex> lk(queueLock);
@@ -2053,6 +2198,138 @@ static void serveFile(int c, const std::string& req) {
         dropJob(j);
     }
     for (size_t i = 0; i < mine.size(); i++) dropJob(mine[i]);
+}
+
+// ===== وسيط BGFT المحلي: يمرّر نفس الـ Range من الرابط إلى نظام PS4 بدون حفظ =====
+static std::mutex proxyLock;
+static int gProxyId = 0;
+static std::string gProxyUrl;
+static long long gProxySize = 0;
+static std::atomic<unsigned long long> gProxySent(0);
+
+static int setProxySource(const std::string& url, long long size) {
+    std::lock_guard<std::mutex> lk(proxyLock);
+    gProxyId++;
+    gProxyUrl = url;
+    gProxySize = size;
+    gProxySent = 0;
+    return gProxyId;
+}
+
+static void clearProxySource() {
+    std::lock_guard<std::mutex> lk(proxyLock);
+    gProxyId = 0;
+    gProxyUrl.clear();
+    gProxySize = 0;
+    gProxySent = 0;
+}
+
+// اتصال واحد متدفق لكل Range: نطلب نفس المدى من الخادم ونمرّره كما هو
+static void serveProxy(int c, const std::string& req) {
+    bool head = req.compare(0, 4, "HEAD") == 0;
+    int id = 0;
+    size_t pp = req.find("/p/");
+    if (pp != std::string::npos) id = atoi(req.c_str() + pp + 3);
+    std::string url;
+    long long total = 0;
+    {
+        std::lock_guard<std::mutex> lk(proxyLock);
+        if (id > 0 && id == gProxyId) { url = gProxyUrl; total = gProxySize; }
+    }
+    if (url.empty() || total <= 0) { reply(c, "404 Not Found", ""); return; }
+
+    long long from = 0, to = total - 1;
+    size_t r = req.find("Range: bytes=");
+    if (r == std::string::npos) r = req.find("range: bytes=");
+    bool partial = r != std::string::npos;
+    if (partial) {
+        char* e = nullptr;
+        from = strtoll(req.c_str() + r + 13, &e, 10);
+        if (e && *e == '-' && e[1] >= '0' && e[1] <= '9') to = strtoll(e + 1, nullptr, 10);
+        if (to > total - 1) to = total - 1;
+    }
+    if (from < 0 || from > to || to >= total) { reply(c, "416 Range Not Satisfiable", ""); return; }
+    long long len = to - from + 1;
+
+    int tmpl = makeHttpTemplate();
+    if (tmpl < 0) { reply(c, "503 Service Unavailable", ""); return; }
+
+    struct UpConn { int conn; int rq; int code; };
+    auto openUp = [&](long long startPos) -> UpConn {
+        UpConn u = {-1, -1, -1};
+        u.conn = hConn(tmpl, url.c_str(), 0);
+        if (u.conn < 0) return u;
+        u.rq = hReq(u.conn, 0, url.c_str(), 0);
+        if (u.rq < 0) { hDelConn(u.conn); u.conn = -1; return u; }
+        std::string rng = "bytes=" + std::to_string(startPos) + "-" + std::to_string(to);
+        hHeader(u.rq, "Range", rng.c_str(), 0);
+        hHeader(u.rq, "Accept-Encoding", "identity", 0);
+        if (hSend(u.rq, nullptr, 0) < 0 || hStatus(u.rq, &u.code) < 0) u.code = -1;
+        return u;
+    };
+    auto closeUp = [](UpConn& u) {
+        if (u.rq >= 0) { hDelReq(u.rq); u.rq = -1; }
+        if (u.conn >= 0) { hDelConn(u.conn); u.conn = -1; }
+    };
+
+    UpConn up = openUp(from);
+    if (up.code != 206 && up.code != 200) {
+        int bad = up.code;
+        closeUp(up);
+        char m[64];
+        snprintf(m, sizeof(m), "upstream %d", bad);
+        reply(c, "502 Bad Gateway", m);
+        return;
+    }
+
+    int sbuf = 1024 * 1024;
+    setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sbuf, sizeof(sbuf));
+    timeval tv = {30, 0};
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    std::string h = std::string("HTTP/1.1 ") + (partial ? "206 Partial Content" : "200 OK") +
+        "\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: " +
+        std::to_string(len) + "\r\n";
+    if (partial)
+        h += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
+             std::to_string(total) + "\r\n";
+    h += "Connection: close\r\n\r\n";
+    if (!sendAll(c, h.data(), h.size()) || head) { closeUp(up); return; }
+
+    const size_t BUF = 128 * 1024;
+    unsigned char* buf = (unsigned char*)malloc(BUF);
+    if (!buf) { closeUp(up); return; }
+    long long sent = 0;
+    long long skip = (up.code == 200) ? from : 0;
+    int fails = 0;
+    bool clientGone = false;
+    while (sent < len) {
+        while (skip > 0) {   // الخادم تجاهل Range: نتخطى ما قبل البداية
+            long long chunk = skip < (long long)BUF ? skip : (long long)BUF;
+            int n = hRead(up.rq, buf, (uint32_t)chunk);
+            if (n <= 0) break;
+            skip -= n;
+        }
+        while (skip == 0 && sent < len) {
+            long long left = len - sent;
+            long long chunk = left < (long long)BUF ? left : (long long)BUF;
+            int n = hRead(up.rq, buf, (uint32_t)chunk);
+            if (n <= 0) break;
+            if (!sendAll(c, (const char*)buf, (size_t)n)) { clientGone = true; break; }
+            sent += n;
+            gProxySent += (unsigned long long)n;
+        }
+        if (clientGone || sent >= len) break;
+        // انقطع اتصال الخادم: نعيد الاتصال من نفس الموضع داخل نفس اتصال BGFT
+        if (++fails > 8) break;
+        closeUp(up);
+        usleep(400000);
+        long long next = from + sent;
+        up = openUp(next);
+        if (up.code != 206 && up.code != 200) { closeUp(up); continue; }
+        skip = (up.code == 200) ? next : 0;
+    }
+    free(buf);
+    closeUp(up);
 }
 
 // الموبايل يبدأ ملف جديد
@@ -2545,6 +2822,11 @@ static void handleConnection(int c) {
 
     if (startsWith(req, "GET /f/") || startsWith(req, "HEAD /f/")) {
         serveFile(c, req);
+        close(c);
+        return;
+    }
+    if (startsWith(req, "GET /p/") || startsWith(req, "HEAD /p/")) {
+        serveProxy(c, req);
         close(c);
         return;
     }
@@ -7592,7 +7874,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v21");
+    notify("1 start v22");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -7623,6 +7905,7 @@ int main(int, char**) {
     }
     notify(online ? "4 network ok" : "4 network failed");
     loadState();
+    cleanOldDownloads("");   // لا نحفظ أي ملف PKG في /user/data
     std::thread(checker).detach();
     std::thread(monitor).detach();
 
