@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <exception>
 #include <ctime>
+#include <pthread.h>
 #include <memory>
 #include <algorithm>
 #include "qrcodegen.hpp"
@@ -1432,6 +1433,17 @@ struct Job {
 };
 static std::mutex relayLock;
 static std::condition_variable relayCv;
+
+// انتظار مع مهلة بدون std::condition_variable::wait_for:
+// على PS4 انتهاء المهلة يرجع رقم خطأ لا تعرفه libc++ فترمي استثناء وينهار التطبيق
+static void waitMs(std::condition_variable& cv, std::unique_lock<std::mutex>& lk, int ms) {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    ts.tv_sec += ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    pthread_cond_timedwait(cv.native_handle(), lk.mutex()->native_handle(), &ts);   // انتهاء المهلة طبيعي
+}
 static std::deque<std::shared_ptr<Job>> jobs;
 static int relayId = 0, jobSeq = 0;
 static long long relaySize = 0;
@@ -2020,7 +2032,7 @@ static void serveFile(int c, const std::string& req) {
                     usleep(100000);
                     continue;
                 }
-                relayCv.wait_for(lk, std::chrono::milliseconds(200));
+                waitMs(relayCv, lk, 200);
             }
             if (gDlCancel) break;
             if (nowMs() - start > 180000) {   // 3 دقائق بلا بيانات
@@ -7579,7 +7591,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v18");
+    notify("1 start v19");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -7610,7 +7622,6 @@ int main(int, char**) {
     }
     notify(online ? "4 network ok" : "4 network failed");
     loadState();
-    notify("5 state ok");
     std::thread(checker).detach();
     std::thread(monitor).detach();
 
@@ -7621,17 +7632,13 @@ int main(int, char**) {
     const int qx = 1500 - size / 2, qy = 540 - size / 2;
 
     padOpen();
-    notify("6 pad ok");
     xkmedia::videoOpen(r);
-    notify("7 video ok");
     xkmedia::musicStart();
-    notify("8 music ok");
     Uint32 frame = 0;
     unsigned int oldButtons = 0;
     SDL_Texture* icon = nullptr;
     int iconVer = 0;
     std::vector<SDL_Texture*> covers = loadCovers(r);
-    notify("9 covers ok");
     double shown = 0;
     unsigned long long lastMoveVal = 0;
     int lastTaskSeen = -2;
@@ -7749,8 +7756,6 @@ int main(int, char**) {
         SDL_RenderPresent(r);
         SDL_UpdateWindowSurface(win);
         Uint32 spent = SDL_GetTicks() - now;
-        if (frame == 1) notify("10 first frame ok");
-        if (frame == 300) notify("11 running ok");
         SDL_Delay(spent < 32 ? 33 - spent : 1);
     }
 }
