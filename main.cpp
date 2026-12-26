@@ -1423,7 +1423,7 @@ static unsigned int padButtons() {
 }
 
 // ===== ريلاي الهاتف → PS4 (رفع مباشر بدون تخزين) =====
-static const long long CHUNK = 2 * 1024 * 1024;
+static const long long CHUNK = 4 * 1024 * 1024;
 struct Job {
     long long off, len;
     int seq;
@@ -2013,7 +2013,7 @@ static void serveFile(int c, const std::string& req) {
     std::deque<std::shared_ptr<Job>> mine;
     long long ask = from;
     for (;;) {
-        while (mine.size() < 3 && ask <= to) {
+        while (mine.size() < 4 && ask <= to) {
             long long len = to - ask + 1 < CHUNK ? to - ask + 1 : CHUNK;
             mine.push_back(addJob(ask, len));
             ask += len;
@@ -2500,7 +2500,7 @@ async function startUpload(file,resumeId){
       }catch(e){up.netErr=true;await sleep(1000)}
     }
   };
-  await Promise.all([worker(),worker(),worker()]);
+  await Promise.all([worker(),worker(),worker(),worker()]);
   if(up.timer){clearInterval(up.timer);up.timer=null}
   up.running=false;
   if(up.done){localStorage.removeItem('xkps_relay');$('upMsg').textContent='اكتمل إرسال الملف إلى PS4 ✔'}
@@ -7540,7 +7540,8 @@ static bool videoDraw(SDL_Renderer* r, Uint32 now) {
     static bool have = false;
     long long seq = nextShow;
     int slot = (int)(seq % SLOTS);
-    if ((!have || now - last >= 1000 / VFPS) && slotReady[slot] == seq) {
+    bool busy = gState == 1 || gState == 2;   // أثناء التحميل نجمّد الفيديو لتوفير المعالج
+    if ((!have || (!busy && now - last >= 1000 / VFPS)) && slotReady[slot] == seq) {
         SDL_UpdateTexture(videoTex, nullptr, slotPix[slot].data(), VW * 4);
         nextShow = seq + 1;
         // توقيت ثابت حتى لا تتقطع الحركة
@@ -7591,7 +7592,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v19");
+    notify("1 start v21");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -7618,7 +7619,7 @@ int main(int, char**) {
     bool online = server >= 0 && !ip.empty();
     if (server >= 0) {
         std::thread([server] { serveLoop(server); }).detach();
-        for (int i = 0; i < 10; i++) std::thread(workerLoop).detach();
+        for (int i = 0; i < 24; i++) std::thread(workerLoop).detach();
     }
     notify(online ? "4 network ok" : "4 network failed");
     loadState();
@@ -7756,6 +7757,7 @@ int main(int, char**) {
         SDL_RenderPresent(r);
         SDL_UpdateWindowSurface(win);
         Uint32 spent = SDL_GetTicks() - now;
-        SDL_Delay(spent < 32 ? 33 - spent : 1);
+        if (state == 1 || state == 2) SDL_Delay(100);   // أثناء التحميل: رسم أقل
+        else SDL_Delay(spent < 32 ? 33 - spent : 1);
     }
 }
