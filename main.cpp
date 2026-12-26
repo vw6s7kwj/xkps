@@ -67,6 +67,7 @@ struct BgftProgress {
 static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ بدء التطبيق
 static std::atomic<int> gTask(-1);
 static std::atomic<bool> gDlPause(false), gDlCancel(false);   // تحكم التحميل المحلي
+static std::atomic<bool> gDlStop(false);                        // إيقاف كل عمال التحميل عند خطأ قاتل
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
@@ -107,6 +108,11 @@ static std::mutex taskLock;
 static std::string gTaskUrl;
 static long long gTaskSize = 0;
 static bool gTaskRange = true;
+static std::string gInputUrl;         // الرابط كما أدخله المستخدم
+static std::string gTaskContentId;    // Content ID للمهمة الحالية
+static std::mutex doneLock;
+static std::string gDoneUrl;          // آخر رابط تم تثبيته بنجاح
+static std::string gDoneContentId;    // آخر Content ID تم تثبيته بنجاح
 
 static void setError(const std::string& e) {
     std::lock_guard<std::mutex> l(errLock);
@@ -115,6 +121,27 @@ static void setError(const std::string& e) {
 static std::string getError() {
     std::lock_guard<std::mutex> l(errLock);
     return gError;
+}
+static std::mutex detailLock;
+static std::string gErrorDetail;
+static void setErrorDetail(const std::string& d) {
+    std::lock_guard<std::mutex> l(detailLock);
+    gErrorDetail = d;
+}
+static std::string getErrorDetail() {
+    std::lock_guard<std::mutex> l(detailLock);
+    return gErrorDetail;
+}
+// تسجيل سبب الفشل في ملف على الجهاز لمعرفة ما حدث لاحقاً
+static void logFailRecord(const std::string& stage, const std::string& detail) {
+    FILE* f = fopen("/user/data/xkps_error.log", "a");
+    if (!f) return;
+    time_t t = time(nullptr);
+    struct tm* tmv = localtime(&t);
+    char ts[40] = "";
+    if (tmv) strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", tmv);
+    fprintf(f, "[%s] %s: %s\n", ts, stage.c_str(), detail.c_str());
+    fclose(f);
 }
 static void setLink(const std::string& u) {
     std::lock_guard<std::mutex> l(linkLock);
@@ -332,8 +359,8 @@ static int createTemplateRaw() {
     if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
     if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
     if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
-    if (pSetRecvTimeout) pSetRecvTimeout(t, 30u * 1000u * 1000u);
-    if (pSetConnTimeout) pSetConnTimeout(t, 15u * 1000u * 1000u);
+    if (pSetRecvTimeout) pSetRecvTimeout(t, 60u * 1000u * 1000u);
+    if (pSetConnTimeout) pSetConnTimeout(t, 20u * 1000u * 1000u);
     return t;
 }
 
@@ -492,6 +519,7 @@ struct LinkCheck {
     std::string contentType;
     int code = 0;
     std::string error;
+    std::string detail;
 };
 
 static std::string fileNameFromUrl(const std::string& url) {
@@ -527,17 +555,45 @@ static std::string filenameFromDisposition(const std::string& d) {
 
 static std::string normalizeLink(std::string raw) {
     raw = trimStr(raw);
-    if (raw.empty() || raw.size() > 2048) return "";
-    // إزالة أي محارف تحكم
-    for (unsigned char c : raw) if (c < 32 || c == 127) return "";
+    if (raw.size() > 8192) return "";
+    // إزالة المحارف غير المرئية والأسطر والمسافات داخل الرابط
+    std::string s;
+    s.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c < 32 || c == 127) continue;
+        if (c == ' ' || c == '\t') continue;
+        s += (char)c;
+    }
+    raw = s;
+    if (raw.empty()) return "";
+    // إذا كان النص يحتوي رابطاً داخله نأخذ من أول http
     std::string low = toLowerStr(raw);
+    size_t hp = low.find("http://"), hs = low.find("https://");
+    size_t start = std::string::npos;
+    if (hs != std::string::npos) start = hs;
+    if (hp != std::string::npos && (start == std::string::npos || hp < start)) start = hp;
+    if (start != std::string::npos && start > 0) raw = raw.substr(start);
+    // قطع عند أول محرف غير ASCII (بقية النص بعد الرابط)
+    {
+        size_t na = 0;
+        while (na < raw.size() && (unsigned char)raw[na] < 128) na++;
+        if (na < raw.size()) raw.resize(na);
+    }
+    if (raw.empty()) return "";
+    // إزالة علامات الاقتباس أو الأقواس من الأطراف
+    while (!raw.empty() && (raw.front() == '"' || raw.front() == '\'' || raw.front() == '<' ||
+                            raw.front() == '(' || raw.front() == '[')) raw.erase(0, 1);
+    while (!raw.empty() && (raw.back() == '"' || raw.back() == '\'' || raw.back() == '>' ||
+                            raw.back() == ')' || raw.back() == ']' || raw.back() == ',' ||
+                            raw.back() == '.' || raw.back() == ';')) raw.pop_back();
+    low = toLowerStr(raw);
     if (low.compare(0, 7, "http://") != 0 && low.compare(0, 8, "https://") != 0) {
         if (raw.find("://") != std::string::npos) return "";   // بروتوكول غير مدعوم
-        if (raw.find(' ') != std::string::npos || raw.find('<') != std::string::npos) return "";
+        if (raw.find('<') != std::string::npos || raw.find(' ') != std::string::npos) return "";
         if (raw.find('.') == std::string::npos) return "";
         raw = "https://" + raw;   // يقبل روابط AkiraBox بدون بروتوكول
     }
-    for (char c : raw) if (c == ' ' || c == '\t') return "";
+    if (raw.size() > 8192) return "";
     return raw;
 }
 
@@ -757,6 +813,12 @@ static std::string mediafireDirectUrl(const std::string& html) {
             while (e < html.size()) {
                 unsigned char c = (unsigned char)html[e];
                 if (c == '\\' && e + 1 < html.size() && html[e + 1] == '/') { e += 2; continue; }
+                // \u0026 و \u002F داخل الرابط جزء منه وليست نهاية له
+                if (c == '\\' && e + 5 < html.size() &&
+                    (html.compare(e, 6, "\\u0026") == 0 || html.compare(e, 6, "\\u002F") == 0)) {
+                    e += 6;
+                    continue;
+                }
                 if (c <= 32 || c == '"' || c == '\'' || c == '<' || c == '>' ||
                     c == ')' || c == '(' || c == '\\') break;
                 e++;
@@ -769,13 +831,180 @@ static std::string mediafireDirectUrl(const std::string& html) {
     return "";
 }
 
+
+// ===== AkiraBox: قراءة معرّف الملف ومحاولة الحصول على رابط تحميل مباشر =====
+static bool endsWithStr(const std::string& s, const char* suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+static bool isAkiraBoxHost(const std::string& host) {
+    return host == "akirabox.com" || host == "akirabox.to" ||
+           endsWithStr(host, ".akirabox.com") || endsWithStr(host, ".akirabox.to");
+}
+
+static bool isAkiraBoxUrl(const std::string& url) {
+    return isAkiraBoxHost(urlHost(url));
+}
+
+// استخراج معرّف الملف من صفحة AkiraBox
+static std::string akiraBoxIdFromHtml(const std::string& html) {
+    size_t p = html.find("\"numericId\"");
+    if (p != std::string::npos) {
+        size_t q = html.rfind("\"id\":\"", p);
+        if (q != std::string::npos) {
+            size_t s = q + 6, e = html.find('"', s);
+            if (e != std::string::npos && e > s && e - s <= 48) {
+                std::string id = html.substr(s, e - s);
+                bool ok = !id.empty();
+                for (unsigned char c : id) if (!isalnum(c)) { ok = false; break; }
+                if (ok) return id;
+            }
+        }
+    }
+    return "";
+}
+
+static std::string akiraBoxIdFromUrl(const std::string& url) {
+    size_t p = url.find("://");
+    if (p == std::string::npos) return "";
+    std::string rest = url.substr(p + 3);
+    size_t q = rest.find('/');
+    if (q == std::string::npos) return "";
+    rest = rest.substr(q + 1);
+    size_t e = rest.find_first_of("/?#");
+    std::string seg = e == std::string::npos ? rest : rest.substr(0, e);
+    if (seg.empty() || seg.size() > 48) return "";
+    std::string lowSeg = toLowerStr(seg);
+    if (lowSeg == "download" || lowSeg == "d") return "";
+    bool ok = true;
+    for (unsigned char c : seg) if (!isalnum(c)) { ok = false; break; }
+    return ok ? seg : "";
+}
+
+static std::string akiraBoxNameFromHtml(const std::string& html) {
+    size_t p = html.find("\"numericId\"");
+    if (p == std::string::npos) return "";
+    size_t n = html.find("\"name\":\"", p);
+    if (n == std::string::npos) return "";
+    size_t s = n + 8, e = html.find('"', s);
+    if (e == std::string::npos) return "";
+    std::string name = html.substr(s, e - s);
+    if (name.find('\\') != std::string::npos) {
+        std::string o;
+        for (size_t i = 0; i < name.size(); i++) {
+            if (name[i] == '\\' && i + 1 < name.size()) { o += name[i + 1]; i++; }
+            else o += name[i];
+        }
+        name = o;
+    }
+    return name;
+}
+
+static long long akiraBoxSizeFromHtml(const std::string& html) {
+    size_t p = html.find("\"numericId\"");
+    if (p == std::string::npos) return 0;
+    size_t s = html.find("\"size\":", p);
+    if (s == std::string::npos || s - p > 4000) return 0;
+    long long v = atoll(html.c_str() + s + 7);
+    return v > 0 ? v : 0;
+}
+
+// POST JSON بسيط (نقرأ جسم الاستجابة حتى مع 4xx)
+static int httpPostJson(const std::string& url, const std::string& body,
+                        std::string* respOut, std::string* errOut) {
+    if (respOut) respOut->clear();
+    if (errOut) errOut->clear();
+    if (hTemplate < 0) {
+        if (!httpInit()) { if (errOut) *errOut = "http init failed"; return -1; }
+    }
+    int c = hConn(hTemplate, url.c_str(), 0);
+    if (c < 0) { if (errOut) *errOut = "connect failed"; return (int)c; }
+    int q = hReq(c, 1, url.c_str(), (uint64_t)body.size());
+    int code = -1;
+    if (q >= 0) {
+        hHeader(q, "Content-Type", "application/json", 0);
+        hHeader(q, "Accept", "application/json", 0);
+        hHeader(q, "Accept-Encoding", "identity", 0);
+        int sr = hSend(q, body.data(), body.size());
+        if (sr < 0) {
+            if (errOut) *errOut = "send failed";
+            code = sr;
+        } else if (hStatus(q, &code) < 0) {
+            if (errOut) *errOut = "status failed";
+            code = -2;
+        } else if (respOut) {
+            char tmp[4096];
+            for (;;) {
+                int n = hRead(q, tmp, sizeof(tmp));
+                if (n <= 0) break;
+                respOut->append(tmp, (size_t)n);
+                if (respOut->size() > 65536) break;
+            }
+        }
+        hDelReq(q);
+    } else {
+        if (errOut) *errOut = "request failed";
+        code = q;
+    }
+    hDelConn(c);
+    return code;
+}
+
+static std::string jsonStrField(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\":\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return "";
+    size_t e = p + k.size();
+    std::string out;
+    while (e < js.size()) {
+        char c = js[e];
+        if (c == '\\' && e + 1 < js.size()) {
+            e++;
+            char x = js[e];
+            out += x == 'n' ? '\n' : x == 't' ? '\t' : x;
+        } else if (c == '"') break;
+        else out += c;
+        e++;
+    }
+    return out;
+}
+
+// يحاول الحصول على رابط تحميل مباشر من AkiraBox
+static bool akiraBoxDirect(const std::string& host, const std::string& id,
+                           std::string& direct, bool& needsCaptcha, std::string& detail) {
+    direct.clear();
+    needsCaptcha = false;
+    detail.clear();
+    std::string api = "https://" + host + "/api/files/" + id + "/download";
+    std::string resp, err;
+    int code = httpPostJson(api, "{}", &resp, &err);
+    if (code < 100) {
+        detail = "akirabox: " + (err.empty() ? std::string("connect failed") : err);
+        return false;
+    }
+    std::string low = toLowerStr(resp);
+    if (low.find("\"captcha\":true") != std::string::npos) {
+        needsCaptcha = true;
+        detail = "akirabox: captcha required (HTTP " + std::to_string(code) + ")";
+        return false;
+    }
+    std::string u = jsonStrField(resp, "url");
+    if (!u.empty() && (u.compare(0, 7, "http://") == 0 || u.compare(0, 8, "https://") == 0)) {
+        direct = cleanExtractedUrl(u);
+        return true;
+    }
+    detail = "akirabox: no url (HTTP " + std::to_string(code) + ")";
+    return false;
+}
+
 static bool checkLink(const std::string& input, LinkCheck& info) {
     std::string cur = normalizeLink(input);
     if (cur.empty()) {
         info.error = "الرجاء إدخال رابط صالح (HTTP/HTTPS أو AkiraBox)";
         return false;
     }
-    int maxHop = 4;
+    int maxHop = 8;
     int mfPages = 0;
     for (int hop = 0; hop < maxHop; hop++) {
         unsigned char head[4096];
@@ -818,7 +1047,7 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
                     looksHtml(head, got);
         if (html) {
             bool mfPage = isMediaFirePage(cur);
-            if (!mfPage && hop >= 3) {
+            if (!mfPage && hop >= 6) {
                 if (isMediaFireHost(urlHost(cur)))
                     info.error = "تعذر استخراج رابط تحميل مباشر من MediaFire — افتح الرابط في المتصفح";
                 else
@@ -836,6 +1065,46 @@ static bool checkLink(const std::string& input, LinkCheck& info) {
                 return false;
             }
             std::string body((const char*)page.data(), pgot);
+            if (isAkiraBoxUrl(cur)) {
+                std::string meta;
+                meta.reserve(body.size());
+                for (size_t k = 0; k < body.size(); k++) {
+                    if (body[k] == '\\' && k + 1 < body.size() && (body[k + 1] == '"' || body[k + 1] == '/')) {
+                        meta += body[k + 1];
+                        k++;
+                    } else {
+                        meta += body[k];
+                    }
+                }
+                std::string id = akiraBoxIdFromHtml(meta);
+                if (id.empty()) id = akiraBoxIdFromUrl(cur);
+                if (id.empty()) {
+                    info.error = "رابط AkiraBox غير صالح — تأكد من نسخ الرابط كاملاً";
+                    info.detail = "akirabox: no file id";
+                    return false;
+                }
+                std::string nm = akiraBoxNameFromHtml(meta);
+                if (!nm.empty()) info.fileName = nm;
+                std::string direct, adetail;
+                bool captcha = false;
+                if (akiraBoxDirect(urlHost(cur), id, direct, captcha, adetail)) {
+                    cur = direct;
+                    maxHop = 10;
+                    continue;
+                }
+                info.detail = adetail;
+                if (captcha) {
+                    info.error = "رابط AkiraBox محمي بتحقق Cloudflare (Captcha) لا يمكن حله من PS4 — حمّل الملف من متصفح الهاتف ثم استخدم تبويب «رفع ملف من الهاتف»، أو الصق رابط تحميل مباشر";
+                } else {
+                    long long asz = akiraBoxSizeFromHtml(meta);
+                    if (asz > 0)
+                        info.error = "تعذر استخراج رابط تحميل مباشر من AkiraBox (" +
+                                     std::to_string(asz / 1048576) + " MB) — حاول مجدداً";
+                    else
+                        info.error = "تعذر استخراج رابط تحميل مباشر من AkiraBox — حاول مجدداً";
+                }
+                return false;
+            }
             if (mfPage) {
                 if (++mfPages > 2) {
                     info.error = "تعذر استخراج رابط تحميل مباشر من MediaFire — افتح الرابط في المتصفح";
@@ -1045,6 +1314,8 @@ static bool jailbreak() {
 // ===== تحميل محلي متعدد الأجزاء مع استكمال ومحاولات إعادة =====
 static std::string dlFailAr(const std::string& ar, const std::string& log) {
     setError(ar);
+    setErrorDetail(log);
+    logFailRecord("fail", log);
     return log;
 }
 
@@ -1060,17 +1331,25 @@ static void cleanOldDownloads(const std::string& keep) {
     closedir(dir);
 }
 
-static int httpRangeFetch(int tmpl, const std::string& url, long long from, long long len,
-                          unsigned char* buf, size_t& got, std::string* err) {
-    got = 0;
+// يجلب النطاق [from..to] من الرابط ويكتبه في الملف مباشرة (اتصال واحد لكل جزء كبير)
+// يرجع 0 إذا اكتمل النطاق، أو -1 عند الانقطاع/الخطأ (مع عدد البايتات المكتوبة في wroteOut)
+static int httpRangeToFile(int tmpl, const std::string& url, long long from, long long to,
+                           int wfd, long long* wroteOut, int* codeOut, std::string* err) {
+    if (wroteOut) *wroteOut = 0;
+    if (codeOut) *codeOut = 0;
     if (err) err->clear();
-    if (tmpl < 0) tmpl = hTemplate;
     int c = hConn(tmpl, url.c_str(), 0);
-    if (c < 0) { if (err) *err = "connect failed"; return (int)c; }
+    if (c < 0) {
+        if (err) *err = "connect failed";
+        if (codeOut) *codeOut = (int)c;
+        return -1;
+    }
     int q = hReq(c, 0, url.c_str(), 0);
     int code = -1;
+    long long wrote = 0;
+    bool doneAll = false;
     if (q >= 0) {
-        std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(from + len - 1);
+        std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(to);
         hHeader(q, "Range", range.c_str(), 0);
         hHeader(q, "Accept-Encoding", "identity", 0);
         int ret = hSend(q, nullptr, 0);
@@ -1080,20 +1359,52 @@ static int httpRangeFetch(int tmpl, const std::string& url, long long from, long
         } else if (hStatus(q, &code) < 0) {
             if (err) *err = "status failed";
             code = -2;
-        } else if (code == 206 || code == 200) {
-            size_t want = (size_t)len;
-            while (got < want) {
-                int n = hRead(q, buf + got, (uint32_t)(want - got));
-                if (n <= 0) break;
-                got += (size_t)n;
+        } else if (code == 206 || (code == 200 && from == 0)) {
+            const size_t BUF = 256 * 1024;
+            unsigned char* buf = (unsigned char*)malloc(BUF);
+            if (!buf) {
+                if (err) *err = "no memory";
+            } else {
+                long long pos = from;
+                bool bad = false;
+                while (pos <= to && !gDlCancel && !gDlStop) {
+                    if (gDlPause) { usleep(150000); continue; }
+                    long long want = std::min<long long>((long long)BUF, to - pos + 1);
+                    int n = hRead(q, buf, (uint32_t)want);
+                    if (n <= 0) { if (err) *err = "read interrupted"; bad = true; break; }
+                    if (lseek(wfd, pos, SEEK_SET) < 0) {
+                        if (err) *err = "seek failed";
+                        bad = true;
+                        break;
+                    }
+                    long long w = 0;
+                    bool werr = false;
+                    while (w < n) {
+                        ssize_t k = write(wfd, buf + w, (size_t)(n - w));
+                        if (k <= 0) { werr = true; break; }
+                        w += k;
+                    }
+                    if (werr) { if (err) *err = "write failed"; bad = true; break; }
+                    pos += n;
+                    wrote += n;
+                    gProgDone += (unsigned long long)n;
+                }
+                free(buf);
+                doneAll = !bad && pos > to;
+                if (bad && err && err->empty()) *err = "interrupted";
             }
+        } else {
+            if (err) *err = "server code " + std::to_string(code);
         }
         hDelReq(q);
     } else {
+        if (err) *err = "request failed";
         code = q;
     }
     hDelConn(c);
-    return code;
+    if (wroteOut) *wroteOut = wrote;
+    if (codeOut) *codeOut = code;
+    return doneAll ? 0 : -1;
 }
 
 struct DlPart { long long start, end, pos; };
@@ -1111,24 +1422,33 @@ static std::string downloadSingle(const std::string& url, long long size, const 
     gProgDone = (unsigned long long)have;
     gProgTotal = (unsigned long long)size;
     std::string result = "OK";
+    std::string detail;
     int fails = 0;
     while (pos < size && !gDlCancel) {
         if (gDlPause) { usleep(150000); continue; }
-        if (gDlCancel) break;
         int c = hConn(tmpl, url.c_str(), 0);
         if (c < 0) {
-            if (++fails >= 12) { result = "download: connect failed"; break; }
+            detail = "download: connect failed";
+            if (++fails >= 20) { result = detail; break; }
             sleep(1);
             continue;
         }
         int q = hReq(c, 0, url.c_str(), 0);
-        if (q < 0) { hDelConn(c); if (++fails >= 12) { result = "download: request failed"; break; } sleep(1); continue; }
+        if (q < 0) {
+            hDelConn(c);
+            detail = "download: request failed";
+            if (++fails >= 20) { result = detail; break; }
+            sleep(1);
+            continue;
+        }
         hHeader(q, "Accept-Encoding", "identity", 0);
         int ret = hSend(q, nullptr, 0), code = 0;
         if (ret < 0 || hStatus(q, &code) < 0 || code != 200) {
             hDelReq(q);
             hDelConn(c);
-            if (++fails >= 12) { result = "download: server code " + std::to_string(code); break; }
+            detail = "download: server code " + std::to_string(code);
+            if (code == 401 || code == 403 || code == 404 || code == 410) { result = detail; break; }
+            if (++fails >= 20) { result = detail; break; }
             sleep(1);
             continue;
         }
@@ -1137,37 +1457,46 @@ static std::string downloadSingle(const std::string& url, long long size, const 
         while (skip > 0 && !gDlCancel) {
             if (gDlPause) { usleep(150000); continue; }
             int n = hRead(q, buf, (uint32_t)std::min<long long>((long long)BUF, skip));
-            if (n <= 0) { ok = false; break; }
+            if (n <= 0) { ok = false; detail = "download: read interrupted"; break; }
             skip -= n;
         }
+        bool progressed = false;
         while (ok && pos < size && !gDlCancel) {
             if (gDlPause) { usleep(150000); continue; }
             long long want = std::min<long long>((long long)BUF, size - pos);
             int n = hRead(q, buf, (uint32_t)want);
-            if (n <= 0) { ok = false; break; }
+            if (n <= 0) { ok = false; detail = "download: read interrupted"; break; }
             lseek(wfd, pos, SEEK_SET);
             long long w = 0;
             while (w < n) {
                 ssize_t k = write(wfd, buf + w, (size_t)(n - w));
-                if (k <= 0) { ok = false; result = "download: write failed"; break; }
+                if (k <= 0) { ok = false; result = "download: write failed"; detail = "download: write failed"; break; }
                 w += k;
             }
             if (!ok) break;
             pos += n;
+            progressed = true;
+            fails = 0;
             gProgDone = (unsigned long long)pos;
         }
         hDelReq(q);
         hDelConn(c);
         if (result != "OK") break;
+        if (progressed) fails = 0;
         if (ok && pos >= size) { fails = 0; break; }
-        if (++fails >= 12) { result = "download: repeated failures"; break; }
+        if (++fails >= 20) { result = detail.empty() ? "download: repeated failures" : detail; break; }
         usleep(500000);
     }
     free(buf);
     close(wfd);
     if (pDelTemplate) pDelTemplate(tmpl);
     if (gDlCancel) return "download: cancelled";
-    if (result != "OK") return dlFailAr("تعذر تحميل الملف — تحقق من الاتصال واضغط إعادة المحاولة", result);
+    if (result != "OK") {
+        if (result.find("write failed") != std::string::npos)
+            return dlFailAr("تعذر الكتابة على قرص PS4 — تأكد من توفر مساحة كافية", result);
+        return dlFailAr("انقطع اتصال التحميل — اضغط إعادة المحاولة" +
+                        (detail.empty() ? std::string() : (" [" + detail + "]")), result);
+    }
     return result;
 }
 
@@ -1212,13 +1541,13 @@ static std::string downloadFile(const std::string& url, long long size, const st
 
     gDlPause = false;
     gDlCancel = false;
+    gDlStop = false;
     gPaused = false;
     gProgTotal = (unsigned long long)size;
     gProgDone = (unsigned long long)doneBytes;
     gStage = 2;
 
     if (!rangeOk) {
-        // الخادم لا يدعم Range: تحميل من البداية بمسار واحد
         int fd0 = open(path.c_str(), O_WRONLY | O_TRUNC);
         if (fd0 >= 0) close(fd0);
         remove(sidecar.c_str());
@@ -1237,35 +1566,29 @@ static std::string downloadFile(const std::string& url, long long size, const st
         }
         int workers = 1;
         long long remain = size - doneBytes;
-        if (remain > 8LL * 1024 * 1024 && parts.size() >= 4) workers = 4;
+        if (remain > 256LL * 1024 * 1024 && parts.size() >= 4) workers = 6;
+        else if (remain > 8LL * 1024 * 1024 && parts.size() >= 4) workers = 4;
         else if (remain > 2LL * 1024 * 1024 && parts.size() >= 2) workers = 2;
         std::mutex partsLock, errLock, sideLock;
         std::atomic<bool> stop(false);
-        std::string failAr;
+        std::string failAr, failDetail;
         std::vector<std::thread> threads;
         for (int i = 0; i < workers; i++) {
             threads.emplace_back([&]() {
                 int tmpl = makeHttpTemplate();
                 if (tmpl < 0) {
                     std::lock_guard<std::mutex> lk(errLock);
-                    if (failAr.empty()) failAr = "تعذر تهيئة الاتصال بالشبكة";
+                    if (failAr.empty()) { failAr = "تعذر تهيئة الاتصال بالشبكة"; failDetail = "download: template"; }
                     stop = true;
+                    gDlStop = true;
                     return;
                 }
                 int wfd = open(path.c_str(), O_WRONLY | O_CREAT, 0777);
                 if (wfd < 0) {
                     std::lock_guard<std::mutex> lk(errLock);
-                    if (failAr.empty()) failAr = "تعذر فتح ملف التحميل";
+                    if (failAr.empty()) { failAr = "تعذر فتح ملف التحميل"; failDetail = "download: open file"; }
                     stop = true;
-                    return;
-                }
-                const size_t BUF = 256 * 1024;
-                unsigned char* buf = (unsigned char*)malloc(BUF);
-                if (!buf) {
-                    close(wfd);
-                    std::lock_guard<std::mutex> lk(errLock);
-                    if (failAr.empty()) failAr = "الذاكرة غير كافية";
-                    stop = true;
+                    gDlStop = true;
                     return;
                 }
                 while (!stop && !gDlCancel) {
@@ -1281,59 +1604,44 @@ static std::string downloadFile(const std::string& url, long long size, const st
                     int fails = 0;
                     while (part.pos <= part.end && !stop && !gDlCancel) {
                         if (gDlPause) { usleep(150000); continue; }
-                        long long want = std::min<long long>((long long)BUF, part.end - part.pos + 1);
-                        size_t got = 0;
+                        long long wrote = 0;
+                        int hc = 0;
                         std::string err;
-                        int code = httpRangeFetch(tmpl, url, part.pos, want, buf, got, &err);
-                        if (code == 206 || (code == 200 && part.pos == 0)) {
-                            if (got == 0) {
-                                if (++fails >= 12) {
-                                    std::lock_guard<std::mutex> lk(errLock);
-                                    if (failAr.empty()) failAr = "تعذر استكمال تحميل الملف — تحقق من الاتصال";
-                                    stop = true;
-                                    break;
-                                }
-                                sleep(1);
-                                continue;
+                        int rr = httpRangeToFile(tmpl, url, part.pos, part.end, wfd, &wrote, &hc, &err);
+                        if (wrote > 0) { part.pos += wrote; fails = 0; }
+                        if (rr == 0) break;
+                        if (gDlCancel || stop) break;
+                        if (hc == 401 || hc == 403 || hc == 404 || hc == 410) {
+                            std::lock_guard<std::mutex> lk(errLock);
+                            if (failAr.empty()) {
+                                failAr = httpErrorAr(hc);
+                                failDetail = "download: server code " + std::to_string(hc);
                             }
-                            if (code == 200 && part.pos != 0) {
-                                std::lock_guard<std::mutex> lk(errLock);
-                                if (failAr.empty()) failAr = "الخادم لا يدعم تجزئة التحميل — أعد المحاولة";
-                                stop = true;
-                                break;
-                            }
-                            lseek(wfd, part.pos, SEEK_SET);
-                            size_t w = 0;
-                            bool werr = false;
-                            while (w < got) {
-                                ssize_t n = write(wfd, buf + w, got - w);
-                                if (n <= 0) { werr = true; break; }
-                                w += (size_t)n;
-                            }
-                            if (werr) {
-                                std::lock_guard<std::mutex> lk(errLock);
-                                if (failAr.empty()) failAr = "تعذر الكتابة على القرص — تأكد من توفر مساحة";
-                                stop = true;
-                                break;
-                            }
-                            part.pos += (long long)got;
-                            gProgDone += (unsigned long long)got;
-                            fails = 0;
-                        } else {
-                            if (code == 401 || code == 403 || code == 404 || code == 410) {
-                                std::lock_guard<std::mutex> lk(errLock);
-                                if (failAr.empty()) failAr = httpErrorAr(code);
-                                stop = true;
-                                break;
-                            }
-                            if (++fails >= 12) {
-                                std::lock_guard<std::mutex> lk(errLock);
-                                if (failAr.empty()) failAr = "فشل تحميل الملف بعد عدة محاولات — اضغط إعادة المحاولة";
-                                stop = true;
-                                break;
-                            }
-                            usleep(500000);
+                            stop = true;
+                            gDlStop = true;
+                            break;
                         }
+                        if (hc == 200 && part.pos != 0) {
+                            std::lock_guard<std::mutex> lk(errLock);
+                            if (failAr.empty()) {
+                                failAr = "الخادم لا يدعم تجزئة التحميل — أعد المحاولة";
+                                failDetail = "download: range ignored";
+                            }
+                            stop = true;
+                            gDlStop = true;
+                            break;
+                        }
+                        if (++fails >= 20) {
+                            std::lock_guard<std::mutex> lk(errLock);
+                            if (failAr.empty()) {
+                                failAr = "انقطع تحميل الملف بعد عدة محاولات — تحقق من الاتصال واضغط إعادة المحاولة";
+                                failDetail = err.empty() ? "download: repeated failures" : ("download: " + err);
+                            }
+                            stop = true;
+                            gDlStop = true;
+                            break;
+                        }
+                        usleep(fails > 6 ? 2000000 : 600000);
                     }
                     if (part.pos > part.end && idx >= 0) {
                         // حفظ الجزء المكتمل لاستكماله بعد أي انقطاع أو إعادة تشغيل
@@ -1342,14 +1650,16 @@ static std::string downloadFile(const std::string& url, long long size, const st
                         if (sf) { fprintf(sf, "%d\n", idx); fclose(sf); }
                     }
                 }
-                free(buf);
                 close(wfd);
                 if (pDelTemplate) pDelTemplate(tmpl);
             });
         }
         for (auto& t : threads) t.join();
         if (gDlCancel) return "download: cancelled";
-        if (!failAr.empty()) return dlFailAr(failAr, "download: failed");
+        if (!failAr.empty()) {
+            if (!failDetail.empty()) setErrorDetail(failDetail);
+            return dlFailAr(failAr, failDetail.empty() ? "download: failed" : failDetail);
+        }
     }
 
     if (stat(path.c_str(), &st) != 0 || (long long)st.st_size != size)
@@ -1368,6 +1678,7 @@ struct OrbisBgftDownloadParamEx {
 static std::string install(const std::string& url, long long size, bool rangeOk) {
     gAlreadyInstalled = false;
     setError("");
+    setErrorDetail("");
     gStage = 3;
     static unsigned char h[4096];
     if (!readPkgHeader(url, h)) return dlFailAr("تعذر قراءة ترويسة الملف — تحقق من الرابط", "install: cannot read PKG header");
@@ -1387,6 +1698,21 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     title[36] = 0;
     char digest[65];
     for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
+
+    // منع تكرار التحميل: نفس الملف سبق تثبيته بنجاح
+    {
+        std::lock_guard<std::mutex> lk(doneLock);
+        gTaskContentId = contentId;
+        if (!gDoneContentId.empty() && gDoneContentId == contentId) {
+            gAlreadyInstalled = true;
+            gStage = 5;
+            gState = 3;
+            gProgDone = (unsigned long long)size;
+            setError("");
+            setErrorDetail("");
+            return "installed already";
+        }
+    }
 
     std::string safeUrl;
     for (char c : url) {
@@ -1513,6 +1839,10 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
         gState = 3;
         gProgDone = (unsigned long long)size;
         setError("");
+        {
+            std::lock_guard<std::mutex> lk(doneLock);
+            gDoneContentId = contentId;
+        }
         return "installed already";
     }
     if (ret) {
@@ -1656,7 +1986,7 @@ static void apiCancel();
 
 static void writeStateNow() {
     std::string url;
-    { std::lock_guard<std::mutex> lk(taskLock); url = gTaskUrl; }
+    { std::lock_guard<std::mutex> lk(taskLock); url = gInputUrl.empty() ? gTaskUrl : gInputUrl; }
     std::string name = getName();
     long long sz = 0;
     bool range = true;
@@ -1665,13 +1995,17 @@ static void writeStateNow() {
     long long rsize = 0;
     std::string rname;
     { std::lock_guard<std::mutex> lk(relayLock); rid = relayId; rsize = relaySize; rname = relayName; }
+    std::string doneUrl, doneId;
+    { std::lock_guard<std::mutex> lk(doneLock); doneUrl = gDoneUrl; doneId = gDoneContentId; }
     std::string out = "{\"url\":\"" + jsonEscape(url) + "\",\"name\":\"" + jsonEscape(name) +
         "\",\"size\":" + std::to_string(sz) + ",\"range\":" + std::string(range ? "true" : "false") +
         ",\"state\":" + std::to_string((int)gState) + ",\"stage\":" + std::to_string((int)gStage) +
         ",\"mode\":" + std::to_string((int)gMode) + ",\"done\":" + std::to_string(gProgDone.load()) +
         ",\"total\":" + std::to_string(gProgTotal.load()) +
         ",\"relayId\":" + std::to_string(rid) + ",\"relaySize\":" + std::to_string(rsize) +
-        ",\"relayName\":\"" + jsonEscape(rname) + "\"}";
+        ",\"relayName\":\"" + jsonEscape(rname) + "\"" +
+        ",\"doneUrl\":\"" + jsonEscape(doneUrl) + "\",\"contentId\":\"" + jsonEscape(doneId) + "\"" +
+        ",\"error\":\"" + jsonEscape(getError()) + "\",\"detail\":\"" + jsonEscape(getErrorDetail()) + "\"}";
     std::string tmp = "/user/data/xkps_state.tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return;
@@ -1683,6 +2017,16 @@ static std::mutex stateWriteLock;
 static void saveState() {
     std::lock_guard<std::mutex> lk(stateWriteLock);
     writeStateNow();
+}
+
+// تخزين أن المهمة الحالية اكتملت (لمنع إعادة تحميل نفس الملف)
+static void markJobDone() {
+    std::string input, cur;
+    { std::lock_guard<std::mutex> lk(taskLock); input = gInputUrl; cur = gTaskUrl; }
+    std::lock_guard<std::mutex> lk(doneLock);
+    if (!gTaskContentId.empty()) gDoneContentId = gTaskContentId;
+    if (!input.empty()) gDoneUrl = input;
+    else if (!cur.empty()) gDoneUrl = cur;
 }
 
 static std::string jsonFindString(const std::string& js, const char* key) {
@@ -1726,12 +2070,20 @@ static void loadState() {
     std::string name = jsonFindString(js, "name");
     long long sz = jsonFindNum(js, "size");
     bool range = js.find("\"range\":true") != std::string::npos;
+    std::string doneUrl = jsonFindString(js, "doneUrl");
+    std::string doneId = jsonFindString(js, "contentId");
     if (!name.empty()) setName(name);
     {
         std::lock_guard<std::mutex> lk(taskLock);
+        gInputUrl = url;
         gTaskUrl = url;
         gTaskSize = sz > 0 ? sz : 0;
         gTaskRange = range;
+    }
+    {
+        std::lock_guard<std::mutex> lk(doneLock);
+        if (!doneUrl.empty()) gDoneUrl = doneUrl;
+        if (!doneId.empty()) gDoneContentId = doneId;
     }
     if (state == 1 || state == 2) {
         if (!url.empty() && url.find("/f/") == std::string::npos) {
@@ -1759,7 +2111,9 @@ static void resetTaskProgress() {
     gPaused = false;
     gDlPause = false;
     gDlCancel = false;
+    gDlStop = false;
     gAlreadyInstalled = false;
+    setErrorDetail("");
 }
 
 static void checker() {
@@ -1774,7 +2128,9 @@ static void checker() {
         int myGen = gCancelGen;
         {
             std::lock_guard<std::mutex> lk(taskLock);
+            gInputUrl = url;
             gTaskUrl = url;
+            gTaskContentId.clear();
             gTaskSize = 0;
             gTaskRange = true;
         }
@@ -1822,6 +2178,8 @@ static void checker() {
                 gState = 3;
                 gStage = 5;
                 setError("");
+                setErrorDetail("");
+                markJobDone();
                 saveState();
             } else if (gTask >= 0) {
                 gState = 2;
@@ -1833,10 +2191,11 @@ static void checker() {
                     gState = 0;
                     gStage = 0;
                     setError("تم إلغاء التحميل");
+                    setErrorDetail("");
                     setName("");
                 } else {
                     if (getError().empty()) setError("فشل التثبيت — اضغط إعادة المحاولة");
-                    setName(getError());
+                    if (getErrorDetail().empty()) setErrorDetail(answer);
                     gState = 4;
                     gStage = 6;
                 }
@@ -1844,8 +2203,12 @@ static void checker() {
             }
         } else {
             if (gCancelGen != myGen) { gDone++; continue; }
+            if (!info.fileName.empty()) setName(info.fileName);
             setError(info.error);
-            setName(info.error);
+            setErrorDetail(info.detail);
+            logFailRecord("checkLink", info.detail.empty()
+                                           ? info.error
+                                           : (info.error + " | " + info.detail));
             notify("link check failed");
             gState = 4;
             gStage = 6;
@@ -1870,6 +2233,15 @@ static void monitor() {
             last = gProgDone.load();
             lastMs = nowMs();
         }
+        if (relayActive && state == 2 && gMode == 2) {
+            long long rs = 0;
+            { std::lock_guard<std::mutex> lk(relayLock); rs = relaySize; }
+            if (rs > 0) {
+                unsigned long long sent = relaySent;
+                if (sent > gProgDone) gProgDone = sent;
+                if ((unsigned long long)rs != gProgTotal) gProgTotal = (unsigned long long)rs;
+            }
+        }
         bool pausedNow = gPaused || gDlPause || relayPaused;
         if (task >= 0 && state == 2 && gProgress && !pausedNow) {
             BgftProgress p;
@@ -1883,6 +2255,9 @@ static void monitor() {
                     char m[128];
                     snprintf(m, sizeof(m), "فشل التحميل في النظام (0x%08X)", (unsigned)p.errorResult);
                     setError(m);
+                    snprintf(m, sizeof(m), "bgft error 0x%08X", (unsigned)p.errorResult);
+                    setErrorDetail(m);
+                    logFailRecord("bgft", getErrorDetail());
                     gStage = 6;
                     gState = 4;
                     saveState();
@@ -1891,10 +2266,13 @@ static void monitor() {
                         gState = 3;
                         gStage = 5;
                         setError("");
+                        setErrorDetail("");
+                        markJobDone();
                         notify("download complete");
                         saveState();
                     }
-                } else if (gStage >= 3 && (p.preparingPercent > 0 || p.localCopyPercent > 0)) {
+                }
+ else if (gStage >= 3 && (p.preparingPercent > 0 || p.localCopyPercent > 0)) {
                     gStage = 4;   // مرحلة التثبيت/النسخ المحلي
                 }
             }
@@ -1978,7 +2356,7 @@ static std::string apiRetry() {
     bool range = true;
     {
         std::lock_guard<std::mutex> lk(taskLock);
-        url = gTaskUrl;
+        url = gInputUrl.empty() ? gTaskUrl : gInputUrl;
         size = gTaskSize;
         range = gTaskRange;
     }
@@ -2021,6 +2399,23 @@ static std::pair<bool, std::string> enqueueLink(const std::string& raw) {
     if (url.empty()) return {false, "الرجاء إدخال رابط صالح (HTTP/HTTPS أو AkiraBox)"};
     {
         std::lock_guard<std::mutex> lk(queueLock);
+        for (const auto& q : queue)
+            if (q == url) return {true, "هذا الرابط موجود في قائمة الانتظار بالفعل — لن يُضاف مرة أخرى"};
+    }
+    if (gState == 1 || gState == 2) {
+        std::string input, cur;
+        { std::lock_guard<std::mutex> lk(taskLock); input = gInputUrl; cur = gTaskUrl; }
+        if ((!input.empty() && input == url) || (!cur.empty() && cur == url))
+            return {true, "هذا الرابط قيد التنفيذ بالفعل — لن يُعاد تحميله مرة أخرى"};
+    }
+    if (gState == 3) {
+        std::string done;
+        { std::lock_guard<std::mutex> lk(doneLock); done = gDoneUrl; }
+        if (!done.empty() && done == url)
+            return {false, "تم تثبيت هذا الملف بالفعل — لم يُعَد تحميله"};
+    }
+    {
+        std::lock_guard<std::mutex> lk(queueLock);
         if (queue.size() >= 100) return {false, "قائمة الانتظار ممتلئة — انتظر انتهاء المهام"};
         queue.push_back(url);
     }
@@ -2028,6 +2423,7 @@ static std::pair<bool, std::string> enqueueLink(const std::string& raw) {
         gState = 0;
         gStage = 0;
         setError("");
+        setErrorDetail("");
     }
     saveState();
     return {true, "تمت إضافة الرابط إلى قائمة التثبيت"};
@@ -2086,6 +2482,7 @@ static std::string statusJson() {
     out += ",\"stageAr\":\"" + std::string(pausedNow ? "متوقف مؤقتاً" : stageAr(stage)) + "\"";
     out += ",\"name\":\"" + jsonEscape(name) + "\"";
     out += ",\"error\":\"" + jsonEscape(err) + "\"";
+    out += ",\"detail\":\"" + jsonEscape(getErrorDetail()) + "\"";
     out += ",\"link\":\"" + jsonEscape(link) + "\"";
     out += ",\"done\":" + std::to_string(done);
     out += ",\"total\":" + std::to_string(total);
@@ -2184,7 +2581,7 @@ static void serveFile(int c, const std::string& req) {
                 waitMs(relayCv, lk, 200);
             }
             if (gDlCancel) break;
-            if (nowMs() - start > 180000) {   // 3 دقائق بلا بيانات
+            if (nowMs() - start > 300000) {   // 5 دقائق بلا بيانات
                 relayStalled = true;
                 setError("انقطع اتصال الهاتف — أعد فتح الصفحة لاستكمال الإرسال");
                 break;
@@ -2213,7 +2610,7 @@ static void startRelay(int c, const std::string& req) {
     for (char& ch : name)
         if (ch == '"' || ch == '\\' || ch == '/' || ch == '?' || (unsigned char)ch <= 32) ch = '_';
     if (size <= 0) { reply(c, "400 Bad Request", "الملف فارغ"); return; }
-    if (size > 64LL * 1024 * 1024 * 1024) { reply(c, "400 Bad Request", "حجم الملف غير صالح"); return; }
+    if (size > 128LL * 1024 * 1024 * 1024) { reply(c, "400 Bad Request", "حجم الملف غير صالح (الحد 120GB)"); return; }
     int conflict = 0;
     int id = 0;
     {
@@ -2428,6 +2825,7 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
     <div class="stat"><span>الاتصال بالـ PS4</span><b id="ps4">—</b></div>
   </div>
   <div id="err" class="err"></div>
+  <div id="detail" class="small" style="display:none;margin-top:6px;color:#ff9a9a;direction:ltr;word-break:break-word"></div>
   <div class="linkbox" id="linkBox"></div>
   <div class="btns">
     <button id="bPause" class="btn-y" onclick="act('pause')">⏸ إيقاف مؤقت</button>
@@ -2444,7 +2842,7 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
 
 <div id="paneLink" class="pane on">
   <div class="card">
-    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">يدعم HTTP / HTTPS وروابط AkiraBox وروابط التحميل المباشرة لملف PKG</div>
+    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">يدعم HTTP / HTTPS و MediaFire و AkiraBox وروابط التحميل المباشرة لملف PKG — إذا طلب AkiraBox تحقق Captcha استخدم «رفع ملف من الهاتف»</div>
     <input id="url" type="text" inputmode="url" autocomplete="off" placeholder="https://example.com/game.pkg" onkeydown="if(event.key==='Enter')sendLink()">
     <button id="bSend" class="btn-g btn-full" onclick="sendLink()">🚀 إرسال الرابط إلى PS4</button>
     <div id="linkMsg" class="msg"></div>
@@ -2512,6 +2910,8 @@ function render(s){
   $('stateTxt').textContent=s.mode===2?'عبر الهاتف':(s.mode===1?'BGFT':(s.mode===3?'تحميل محلي':''));
   const err=$('err');
   if(s.error){err.textContent=s.error;err.classList.add('show')}else{err.classList.remove('show')}
+  const dt=$('detail');
+  if(s.detail){dt.textContent='السبب: '+s.detail;dt.style.display='block'}else{dt.style.display='none'}
   $('linkBox').textContent=s.link?('الرابط: '+s.link):'';
   const running=s.state===1||s.state===2;
   $('bPause').disabled=!(s.state===2&&!s.paused);
@@ -2662,6 +3062,7 @@ window.addEventListener('beforeunload',function(e){
 (function init(){
   const u=localStorage.getItem('xkps_last_url');
   if(u)$('url').value=u;
+  try{const rl=JSON.parse(localStorage.getItem('xkps_relay')||'null'); if(rl&&rl.size){$('upMsg').textContent='لاستكمال الإرسال: اختر نفس الملف ('+rl.name+') ثم اضغط «استئناف إرسال الملف السابق»';}}catch(e){}
   poll();
 })();
 </script>
@@ -2671,13 +3072,13 @@ window.addEventListener('beforeunload',function(e){
 }
 
 static void handleConnection(int c) {
-    timeval tv = {2, 0};
+    timeval tv = {8, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int nd = 1;
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
     std::string req;
-    char buf[2048];
-    while (req.size() < 16384 && req.find("\r\n\r\n") == std::string::npos) {
+    char buf[4096];
+    while (req.size() < 32768 && req.find("\r\n\r\n") == std::string::npos) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, n);
@@ -2762,7 +3163,7 @@ static void handleConnection(int c) {
         if (clen < 0) clen = number(req, "content-length:");
         size_t he = req.find("\r\n\r\n");
         std::string body = he == std::string::npos ? "" : req.substr(he + 4);
-        if (clen > 0 && clen <= 8192) {
+        if (clen > 0 && clen <= 32768) {
             while ((long long)body.size() < clen) {
                 int n = recv(c, buf, sizeof(buf), 0);
                 if (n <= 0) break;
@@ -2777,6 +3178,9 @@ static void handleConnection(int c) {
             if (a != std::string::npos && b != std::string::npos && b > a)
                 raw = decode(req.substr(a + 1, b - a - 1));
         }
+        raw = trimStr(raw);
+        if (raw.size() > 4 && toLowerStr(raw.substr(0, 4)) == "url=") raw = raw.substr(4);
+        if (raw.find("http%3A") == 0 || raw.find("https%3A") == 0) raw = decode(raw);
         if (raw.find("http") != 0) {
             // ربما JSON {"url":"..."}
             size_t q1 = raw.find('"'), q2 = q1 == std::string::npos ? std::string::npos : raw.find('"', q1 + 1);
@@ -7741,7 +8145,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v21");
+    notify("1 start v22");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
