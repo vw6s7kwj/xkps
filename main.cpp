@@ -4984,12 +4984,273 @@ static void musicStart() {
 
 }  // namespace xkmedia
 
+struct OrbisBgftInitParams { void* heap; size_t heapSize; };
+
+struct OrbisBgftDownloadParam {
+    int userId; int entitlementType;
+    const char *id, *contentUrl, *contentExUrl, *contentName, *iconPath, *skuId;
+    int option;
+    const char *playgoScenarioId, *releaseDate, *packageType, *packageSubType;
+    unsigned long packageSize;
+};
+
+static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
+
+struct BgftProgress {
+    uint16_t bits; int16_t errorResult;
+    uint32_t length, transferred, lengthTotal, transferredTotal;
+    uint32_t numIndex, numTotal, restSec, restSecTotal;
+    int32_t preparingPercent, localCopyPercent;
+    char spare[64];
+};
+
+static std::string toLowerStr(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static const char* const XK_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36";
+
+// ===== طبقة HTTP (sceHttp) مع اتباع التحويلات وقراءة الترويسات =====
+static int (*hConn)(int, const char*, int);
+static int (*hReq)(int, int, const char*, uint64_t);
+static int (*hSend)(int, const void*, size_t);
+static int (*hStatus)(int, int*);
+static int (*hLength)(int, int*, uint64_t*);
+static int (*hRead)(int, void*, uint32_t);
+static int (*hHeader)(int, const char*, const char*, uint32_t);
+static int (*hDelReq)(int);
+static int (*hDelConn)(int);
+static int (*pCreateTemplate)(int, const char*, int, int) = nullptr;
+static int (*pSetHeaderMax)(int, size_t) = nullptr;
+static int (*pSetAutoRedirect)(int, int) = nullptr;
+static int (*pDisableOption)(int, uint32_t) = nullptr;
+static int (*pSetRecvTimeout)(int, uint32_t) = nullptr;
+static int (*pSetConnTimeout)(int, uint32_t) = nullptr;
+static int (*pAllHeaders)(int, char**, size_t*) = nullptr;
+static int (*pDelTemplate)(int) = nullptr;
+static int hLib = -1;
+static int hTemplate = -1;
+static std::mutex httpLock;
+
+static int createTemplateRaw() {
+    if (hLib < 0 || !pCreateTemplate) return -1;
+    int t = pCreateTemplate(hLib, "XKPS", 2, 1);
+    if (t < 0) return -1;
+    if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
+    if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
+    if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
+    if (pSetRecvTimeout) pSetRecvTimeout(t, 35u * 1000u * 1000u);
+    if (pSetConnTimeout) pSetConnTimeout(t, 12u * 1000u * 1000u);
+    return t;
+}
+
+static int makeHttpTemplate() {
+    std::lock_guard<std::mutex> lk(httpLock);
+    if (hLib < 0 || !pCreateTemplate) {
+        int net = loadModule("libSceNet.sprx"), ssl = loadModule("libSceSsl.sprx"),
+            http = loadModule("libSceHttp.sprx");
+        int (*pool)(const char*, int, int) = nullptr;
+        int (*sslInit)(size_t) = nullptr;
+        int (*init)(int, int, size_t) = nullptr;
+        if (!symbol(net, "sceNetPoolCreate", pool) || !symbol(ssl, "sceSslInit", sslInit) ||
+            !symbol(http, "sceHttpInit", init) || !symbol(http, "sceHttpCreateTemplate", pCreateTemplate) ||
+            !symbol(http, "sceHttpCreateConnectionWithURL", hConn) ||
+            !symbol(http, "sceHttpCreateRequestWithURL", hReq) ||
+            !symbol(http, "sceHttpSendRequest", hSend) ||
+            !symbol(http, "sceHttpGetStatusCode", hStatus) ||
+            !symbol(http, "sceHttpGetResponseContentLength", hLength) ||
+            !symbol(http, "sceHttpReadData", hRead) ||
+            !symbol(http, "sceHttpAddRequestHeader", hHeader) ||
+            !symbol(http, "sceHttpDeleteRequest", hDelReq) ||
+            !symbol(http, "sceHttpDeleteConnection", hDelConn)) return -1;
+        symbol(http, "sceHttpSetResponseHeaderMaxSize", pSetHeaderMax);
+        symbol(http, "sceHttpSetAutoRedirect", pSetAutoRedirect);
+        symbol(http, "sceHttpsDisableOption", pDisableOption);
+        symbol(http, "sceHttpSetRecvTimeOut", pSetRecvTimeout);
+        if (!pSetRecvTimeout) symbol(http, "sceHttpSetRecvTimeout", pSetRecvTimeout);
+        symbol(http, "sceHttpSetConnectTimeOut", pSetConnTimeout);
+        if (!pSetConnTimeout) symbol(http, "sceHttpSetConnectTimeout", pSetConnTimeout);
+        symbol(http, "sceHttpGetAllResponseHeaders", pAllHeaders);
+        symbol(http, "sceHttpDeleteTemplate", pDelTemplate);
+
+        int mem = pool("xkps", 1024 * 1024, 0);
+        int ctx = sslInit(512 * 1024);
+        int lib = init(mem, ctx, 1024 * 1024);
+        if (mem < 0 || ctx < 0 || lib < 0) return -1;
+        hLib = lib;
+    }
+    if (hTemplate < 0) hTemplate = createTemplateRaw();
+    return createTemplateRaw();
+}
+
+static bool httpInit() {
+    if (hTemplate >= 0) return true;
+    return makeHttpTemplate() >= 0;
+}
+
+static bool headerValue(const std::string& headers, const char* key, std::string& out) {
+    std::string k = toLowerStr(key) + ":";
+    for (size_t i = 0; i < headers.size();) {
+        size_t e = headers.find('\n', i);
+        if (e == std::string::npos) e = headers.size();
+        std::string line = headers.substr(i, e - i);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.size() > k.size() && toLowerStr(line.substr(0, k.size())) == k) {
+            std::string v = line.substr(k.size());
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+            out = v;
+            return true;
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+// طلب HTTP خام. يعيد كود HTTP (>=100) أو خطأ سالب. الترويسات تُملأ إن توفرت.
+static int httpRequestEx(const std::string& url, int tmpl, int method,
+                         unsigned char* out, size_t want, unsigned long long from,
+                         long long* outLength, size_t* gotOut,
+                         std::string* headersOut, std::string* errOut) {
+    if (gotOut) *gotOut = 0;
+    if (outLength) *outLength = -1;
+    if (errOut) errOut->clear();
+    if (headersOut) headersOut->clear();
+    if (tmpl < 0) tmpl = hTemplate;
+    if (tmpl < 0) {
+        if (!httpInit()) { if (errOut) *errOut = "http init failed"; return -1; }
+        tmpl = hTemplate;
+    }
+    int c = hConn(tmpl, url.c_str(), 0);
+    if (c < 0) { if (errOut) *errOut = "connect failed"; return c; }
+    int q = hReq(c, method, url.c_str(), 0);
+    int code = -1;
+    if (q >= 0) {
+        if (out && want > 0) {
+            std::string range = "bytes=" + std::to_string(from) + "-" +
+                                std::to_string(from + (unsigned long long)want - 1);
+            hHeader(q, "Range", range.c_str(), 0);
+        }
+        hHeader(q, "Accept-Encoding", "identity", 0);
+        hHeader(q, "User-Agent", XK_UA, 0);
+        hHeader(q, "Accept", "*/*", 0);
+        int ret = hSend(q, nullptr, 0);
+        if (ret < 0) {
+            if (errOut) *errOut = "send failed";
+            code = ret;
+        } else if (hStatus(q, &code) < 0) {
+            if (errOut) *errOut = "status failed";
+            code = -2;
+        } else {
+            if (headersOut && pAllHeaders) {
+                char* hb = nullptr;
+                size_t hs = 0;
+                if (pAllHeaders(q, &hb, &hs) == 0 && hb && hs > 0) {
+                    size_t limit = hs > 16384 ? 16384 : hs;
+                    headersOut->assign(hb, limit);
+                }
+            }
+            if (outLength) {
+                int kind = -1;
+                uint64_t len = 0;
+                if (hLength(q, &kind, &len) >= 0 && kind == 0) *outLength = (long long)len;
+            }
+            if (out && want > 0 && method != 2) {
+                size_t got = 0;
+                while (got < want) {
+                    int n = hRead(q, out + got, (uint32_t)(want - got));
+                    if (n <= 0) break;
+                    got += (size_t)n;
+                }
+                if (gotOut) *gotOut = got;
+            }
+        }
+        hDelReq(q);
+    } else {
+        if (errOut) *errOut = "request failed";
+        code = q;
+    }
+    hDelConn(c);
+    return code;
+}
+
+// نسخة مبسطة للاستخدام الداخلي (تقرأ ترويسة PKG وأجزاء منها)
+static std::string request(const std::string& url, int method, long long* size,
+                           unsigned char* out, size_t want,
+                           unsigned long long from = 0) {
+    long long len = -1;
+    size_t got = 0;
+    std::string err;
+    int code = httpRequestEx(url, -1, method, out, want, from, &len, &got, nullptr, &err);
+    if (code < 100) return err.empty() ? "connect failed" : err;
+    if (code != 206 && (code != 200 || from != 0)) return "server code " + std::to_string(code);
+    if (size) *size = len > 0 ? len : 0;
+    if (out && got < want) return "short read";
+    return "OK";
+}
+
+static int loadInternal(uint32_t id, const char* name) {
+    int (*load)(uint32_t) = nullptr;
+    int (*list)(int*, size_t, size_t*) = nullptr;
+    int (*info)(int, void*) = nullptr;
+    int sys = loadModule("libSceSysmodule.sprx");
+    if (!symbol(sys, "sceSysmoduleLoadModuleInternal", load) ||
+        !symbol(0x2001, "sceKernelGetModuleList", list) ||
+        !symbol(0x2001, "sceKernelGetModuleInfo", info))
+        return loadModule((std::string(name) + ".sprx").c_str());
+    int ret = load(id);
+    if (ret) {
+        // إذا فشل sysmodule نجرب التحميل المباشر من مسار المكتبة
+        int h = loadModule((std::string(name) + ".sprx").c_str());
+        if (h > 0) return h;
+        char m[128];
+        snprintf(m, sizeof(m), "%s: sysmodule 0x%08X, path 0x%08X", name, (unsigned)ret, (unsigned)h);
+        notify(m);
+        return ret < 0 ? ret : -ret;
+    }
+    static int handles[256];
+    size_t count = 0;
+    if (list(handles, 256, &count) == 0)
+        for (size_t i = 0; i < count && i < 256; i++) {
+            alignas(8) unsigned char m[0x160] = {};
+            size_t len = sizeof(m);
+            memcpy(m, &len, sizeof(len));
+            if (info(handles[i], m) == 0 && strstr((const char*)m + 8, name))
+                return handles[i];
+        }
+    return loadModule((std::string(name) + ".sprx").c_str());
+}
+
+struct JailbreakBackup {
+    uint32_t uid, ruid, rgid, groups;
+    uint64_t paid, caps[2];
+    void* prison;
+    void *cdir, *jdir, *rdir;
+};
+static bool jailbreak() {
+    static JailbreakBackup backup;
+    static bool done = false;
+    if (done) return true;
+    long ret = 500;              // رقم الـ syscall
+    unsigned char failed = 0;
+    register long cmd __asm__("rdi") = 2;
+    register void* data __asm__("rsi") = &backup;
+    __asm__ volatile("syscall; setc %1"
+        : "+a"(ret), "=q"(failed), "+r"(cmd), "+r"(data)
+        :: "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    done = !failed && ret == 0;
+    return done;
+}
+
 static const char* PAGE = R"XK(<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>XKPS</title>
 <style>body{font-family:sans-serif;background:#070b24;color:#eef6ff;padding:24px;max-width:480px;margin:auto}
 input,button{font:inherit;width:100%;box-sizing:border-box;padding:14px;border:0;border-radius:12px;margin-top:12px}button{background:#47e5ff}</style>
-<h1>XKPS</h1><p>المرحلة 1: تجربة الاتصال</p><input id="u" dir="ltr" placeholder="رابط PKG"><button id="b">إرسال إلى PS4</button><p id="m"></p>
-<script>b.onclick=async()=>{try{const r=await fetch('/link',{method:'POST',body:u.value.trim()});m.textContent=await r.text()}catch(e){m.textContent='تعذر الاتصال بالـ PS4'}}</script></html>)XK";
+<h1>XKPS</h1><p>المرحلة 2: التحميل</p><p id="s"></p><input id="u" dir="ltr" placeholder="رابط PKG"><button id="b">إرسال إلى PS4</button><p id="m"></p>
+<script>b.onclick=async()=>{try{const r=await fetch('/link',{method:'POST',body:u.value.trim()});m.textContent=await r.text()}catch(e){m.textContent='تعذر الاتصال بالـ PS4'}}
+setInterval(async()=>{try{s.textContent=await(await fetch('/status')).text()}catch(e){s.textContent='التطبيق مغلق أو الشبكة مقطوعة'}},2000)</script></html>)XK";
 
 static void answer(int c, const char* type, const std::string& body) {
     std::string out = std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + type +
@@ -5000,6 +5261,120 @@ static void answer(int c, const char* type, const std::string& body) {
         int n = send(c, out.data() + sent, out.size() - sent, 0);
         if (n <= 0) break;
         sent += n;
+    }
+}
+
+static std::mutex jobLock;
+static std::string jobUrl, manifest, status = "جاهز";
+static std::atomic<bool> busy(false);
+static void say(const std::string& web, const std::string& tv) {
+    { std::lock_guard<std::mutex> l(jobLock); status = web; }
+    notify(tv.c_str());
+}
+static void failJob(const char* web, const char* step, int code) {
+    char m[200];
+    snprintf(m, sizeof(m), "FAILED: %s 0x%08X", step, (unsigned)code);
+    say(std::string(web) + " (" + m + ")", m);
+}
+
+static void install(const std::string& url) {
+    say("جارٍ فحص الرابط", "checking link");
+    static unsigned char h[4096];
+    std::string res = httpInit() ? request(url, 0, nullptr, h, 4096) : "http init failed";
+    if (res != "OK") { say("تعذر قراءة الرابط: " + res, "FAILED: " + res.substr(0, 200)); return; }
+    if (memcmp(h, "\x7f" "CNT", 4) != 0) { say("الرابط ليس ملف PKG مباشر", "FAILED: not a PKG"); return; }
+    unsigned long long size = 0;
+    for (int i = 0; i < 8; i++) size = size << 8 | h[0x430 + i];
+    if (!size) { say("تعذر تحديد الحجم", "FAILED: unknown size"); return; }
+    if (size > 100ULL << 30) { say("الملف أكبر من 100GB — مرفوض", "REFUSED: over 100GB"); return; }
+    static char id[37];
+    memcpy(id, h + 0x40, 36);
+    char digest[65];
+    for (int i = 0; i < 32; i++) snprintf(digest + i * 2, 3, "%02X", h[0xFE0 + i]);
+    std::string safe;
+    for (char c : url) {
+        if (c == '"' || c == '\\' || (unsigned char)c <= 32) { say("الرابط يحتوي رموزًا غير صالحة", "FAILED: bad link"); return; }
+        safe += c;
+    }
+    {
+        std::lock_guard<std::mutex> l(jobLock);
+        std::string n = std::to_string(size);
+        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
+            "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safe + "\",\"fileOffset\":0,\"fileSize\":" + n +
+            ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
+    }
+    if (!jailbreak()) { say("فعّل GoldHEN", "FAILED: jailbreak"); return; }
+    int util = loadInternal(0x80000014, "libSceAppInstUtil");
+    int bgft = loadInternal(0x8000002A, "libSceBgft");
+    int users = loadModule("libSceUserService.sprx");
+    int (*appInit)() = nullptr;
+    int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
+    int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
+    int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
+    int (*start)(int) = nullptr;
+    int (*progress)(int, BgftProgress*) = nullptr;
+    int (*userInit)(void*) = nullptr;
+    int (*getUser)(int*) = nullptr;
+    symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
+    symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug);
+    if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", progress))
+        symbol(bgft, "sceBgftServiceIntDownloadGetProgress", progress);
+    if (!symbol(util, "sceAppInstUtilInitialize", appInit) || !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
+        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) || (!regDebug && !regUrl) ||
+        !symbol(users, "sceUserServiceInitialize", userInit) || !symbol(users, "sceUserServiceGetForegroundUser", getUser)) {
+        say("خدمات التثبيت غير متاحة", "FAILED: system functions"); return;
+    }
+    static bool ready = false;
+    int ret = 0;
+    if (!ready) {
+        static OrbisBgftInitParams init;
+        init.heapSize = 1024 * 1024;
+        init.heap = static_cast<decltype(init.heap)>(calloc(1, init.heapSize));
+        if ((ret = appInit())) { failJob("فشل التهيئة", "AppInstUtil", ret); return; }
+        if ((ret = bgftInit(&init))) { failJob("فشل التهيئة", "BGFT init", ret); return; }
+        userInit(nullptr);
+        ready = true;
+    }
+    OrbisBgftDownloadParam p;
+    memset(&p, 0, sizeof(p));
+    if ((ret = getUser(&p.userId))) { failJob("تعذر تحديد المستخدم", "user", ret); return; }
+    static std::string local;
+    local = "http://127.0.0.1:" + std::to_string(PORT) + "/m.json";
+    p.entitlementType = 5;
+    p.id = id;
+    p.contentName = id;
+    p.contentUrl = local.c_str();
+    p.contentExUrl = p.iconPath = p.skuId = p.releaseDate = p.packageSubType = "";
+    p.playgoScenarioId = "0";
+    p.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+    p.packageType = "PS4GD";
+    p.packageSize = (unsigned long)size;
+    int task = -1;
+    ret = regDebug ? regDebug(&p, &task) : -1;
+    if (ret && regUrl) { task = -1; ret = regUrl(&p, &task); }
+    if (ret) { failJob("فشل تسجيل التحميل", "register", ret); return; }
+    if ((ret = start(task))) { failJob("فشل بدء التحميل", "start", ret); return; }
+    say("بدأ التحميل بخدمة النظام", "download started - see PS4 Notifications");
+    unsigned long long last = 0;
+    int idle = 0, step = 0;
+    for (; progress;) {
+        sleep(5);
+        BgftProgress g;
+        memset(&g, 0, sizeof(g));
+        if ((ret = progress(task, &g))) { failJob("تعذر قراءة التقدم", "progress", ret); return; }
+        if (g.errorResult) { failJob("خطأ من النظام", "BGFT", g.errorResult & 0xFFFF); return; }
+        unsigned long long done = std::max(g.transferred, g.transferredTotal);
+        unsigned long long len = g.lengthTotal ? g.lengthTotal : g.length;
+        int pct = len ? (int)(done * 100 / len) : 0;
+        {
+            std::lock_guard<std::mutex> l(jobLock);
+            status = "التحميل " + std::to_string(pct) + "% — " + std::to_string(done >> 20) + " MB";
+        }
+        if (len && done >= len) { say("اكتمل التحميل — تابع التثبيت من الإشعارات", "download complete"); return; }
+        if (pct >= step + 10) { step = pct / 10 * 10; notify(("download " + std::to_string(step) + "%").c_str()); }
+        idle = done == last ? idle + 5 : 0;
+        last = done;
+        if (idle == 60) say("لا توجد بيانات منذ دقيقة", "STUCK: no data for 60s, " + std::to_string(done >> 20) + " MB");
     }
 }
 
@@ -5026,9 +5401,20 @@ static void handle(int c) {
         if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0)
             answer(c, "text/plain", "الرابط غير صالح");
         else {
-            notify(("link received: " + url.substr(0, 200)).c_str());
-            answer(c, "text/plain", "وصل الرابط إلى PS4 (التحميل في المرحلة 2)");
+            if (busy.exchange(true)) answer(c, "text/plain", "يوجد تحميل شغال الآن");
+            else {
+                std::thread([url] { install(url); busy = false; }).detach();
+                answer(c, "text/plain", "وصل الرابط إلى PS4");
+            }
         }
+    } else if (req.compare(0, 11, "GET /m.json") == 0 || req.compare(0, 12, "HEAD /m.json") == 0) {
+        std::string m;
+        { std::lock_guard<std::mutex> l(jobLock); m = manifest; }
+        answer(c, "application/json", req[0] == 'H' ? "" : m);
+    } else if (req.compare(0, 11, "GET /status") == 0) {
+        std::string t;
+        { std::lock_guard<std::mutex> l(jobLock); t = status; }
+        answer(c, "text/plain", t);
     } else if (!req.empty()) answer(c, "text/html", PAGE);
     close(c);
 }
@@ -5063,6 +5449,8 @@ int main(int, char**) {
     sceSystemServiceHideSplashScreen();
 
     std::thread(serve).detach();
+    xkmedia::videoOpen(r);
+    xkmedia::musicStart();
     const std::string link = "http://" + localIp() + ":" + std::to_string(PORT) + "/";
     const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(link.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
     const int s = 340 / (qr.getSize() + 8), size = qr.getSize() * s;
