@@ -877,13 +877,21 @@ static int hLib = -1;
 static int hTemplate = -1;
 static std::mutex httpLock;
 
+// فحص الشهادة: 0x8095F00C يعني أن PS4 رفض شهادة السيرفر.
+// هذا الـ callback يقبل أي شهادة (لا يوجد تحقق من هوية السيرفر).
+typedef int (*XkSslCb)(int, unsigned int, void* const*, int, void*);
+static int (*pSetSslCallback)(int, XkSslCb, void*) = nullptr;
+static int gDisableRet = -999, gCallbackRet = -999;   // -999 = الدالة غير موجودة
+static int acceptCert(int, unsigned int, void* const*, int, void*) { return 0; }
+
 static int createTemplateRaw() {
     if (hLib < 0 || !pCreateTemplate) return -1;
     int t = pCreateTemplate(hLib, "XKPS", 2, 1);
     if (t < 0) return -1;
     if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
     if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
-    if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
+    if (pDisableOption) gDisableRet = pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
+    if (pSetSslCallback) gCallbackRet = pSetSslCallback(t, acceptCert, nullptr);
     if (pSetRecvTimeout) pSetRecvTimeout(t, 35u * 1000u * 1000u);
     if (pSetConnTimeout) pSetConnTimeout(t, 12u * 1000u * 1000u);
     return t;
@@ -911,6 +919,7 @@ static int makeHttpTemplate() {
         symbol(http, "sceHttpSetResponseHeaderMaxSize", pSetHeaderMax);
         symbol(http, "sceHttpSetAutoRedirect", pSetAutoRedirect);
         symbol(http, "sceHttpsDisableOption", pDisableOption);
+        symbol(http, "sceHttpsSetSslCallback", pSetSslCallback);
         symbol(http, "sceHttpSetRecvTimeOut", pSetRecvTimeout);
         if (!pSetRecvTimeout) symbol(http, "sceHttpSetRecvTimeout", pSetRecvTimeout);
         symbol(http, "sceHttpSetConnectTimeOut", pSetConnTimeout);
@@ -981,8 +990,8 @@ static int httpRequestEx(const std::string& url, int tmpl, int method,
         int ret = hSend(q, nullptr, 0);
         if (ret < 0) {
             if (errOut) {
-                char e[32];
-                snprintf(e, sizeof(e), "send failed 0x%08X", (unsigned)ret);
+                char e[64];
+                snprintf(e, sizeof(e), "send failed 0x%08X D=%d C=%d", (unsigned)ret, gDisableRet, gCallbackRet);
                 *errOut = e;
             }
             code = ret;
