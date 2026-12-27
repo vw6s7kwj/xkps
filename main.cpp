@@ -980,7 +980,11 @@ static int httpRequestEx(const std::string& url, int tmpl, int method,
         hHeader(q, "Accept", "*/*", 0);
         int ret = hSend(q, nullptr, 0);
         if (ret < 0) {
-            if (errOut) *errOut = "send failed";
+            if (errOut) {
+                char e[32];
+                snprintf(e, sizeof(e), "send failed 0x%08X", (unsigned)ret);
+                *errOut = e;
+            }
             code = ret;
         } else if (hStatus(q, &code) < 0) {
             if (errOut) *errOut = "status failed";
@@ -1342,7 +1346,13 @@ static void install(const std::string& url) {
     gDone = 0; gTotal = 0; gSpeed = 0;
     say("جارٍ فحص الرابط", "checking link");
     static unsigned char h[4096];
-    std::string res = httpInit() ? request(url, 0, nullptr, h, 4096) : "http init failed";
+    std::string res = "http init failed";
+    // ثلاث محاولات: أول اتصال قد يفشل مؤقتًا
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (httpInit()) res = request(url, 0, nullptr, h, 4096);
+        if (res == "OK") break;
+        if (attempt < 2) sleep(2);
+    }
     if (res != "OK") { say("تعذر قراءة الرابط: " + res, "FAILED: " + res.substr(0, 200)); return; }
     if (memcmp(h, "\x7f" "CNT", 4) != 0) {
         // نعرض نوع الملف الذي وصل فعلاً لمعرفة سبب الرفض
