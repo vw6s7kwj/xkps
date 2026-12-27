@@ -1777,9 +1777,10 @@ static std::string downloadFile(const std::string& url, long long size, const st
         else if (remain > 256LL * 1024 * 1024) workers = 16;
         else if (remain > 32LL * 1024 * 1024) workers = 12;
         else if (remain > 4LL * 1024 * 1024) workers = 8;
-        const int MAX_WORKERS = relayLink ? 2 : 48;
+        const int MAX_WORKERS = relayLink ? 2 : 4;
         if ((int)parts.size() < workers) workers = (int)parts.size();
         if (workers < 1) workers = 1;
+        if (workers > MAX_WORKERS) workers = MAX_WORKERS;
         // كل طلب يغطي عدة مقاطع متتالية: اتصالات أقل بكثير = سرعة أعلى،
         // لكن نُبقي مقاطع كافية لكل خيط حتى لا تقل الاتصالات المتوازية
         // الأجزاء صارت كتل كبيرة متّصلة، فما نحتاج دمج عدة أجزاء في طلب واحد
