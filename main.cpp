@@ -3,6 +3,7 @@
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
@@ -22,6 +23,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
 #include <chrono>
@@ -56,6 +58,11 @@ struct OrbisBgftDownloadParam {
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
 static const int PORT = 12800;
+// إصلاح 8: هوية متصفح حقيقية — مواقع الرفع (MediaFire/AkiraBox/Cloudflare) ترفض
+// هوية الجهاز الافتراضية فترجع 403 أو تقطع الاتصال، والنتيجة تحميل يبقى على 0 بايت.
+static const char* const XK_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36";
 static std::deque<std::string> queue;
 static std::mutex queueLock;
 static std::atomic<size_t> gDone(0);   // عدد الروابط المنتهية
@@ -63,13 +70,24 @@ static std::atomic<int> gRelayNow(0);  // رقم ملف الموبايل الج�
 static std::string manifest;           // ملف وصف التنزيل الذي يقرأه نظام PS4
 static std::mutex manifestLock;
 
+// ===== إصلاح جوهري 1: بنية تقدّم BGFT كانت معرّفة بخطأ إزاحة 4 بايت =====
+// النظام يعيد: bits(uint16) و errorResult(int16) — لا uint32/int32.
+// التعريف القديم كان يقرأ كل الحقول مزحوفة بايتين-أربعة، فكان transferredTotal يقرأ numIndex (صفر دائماً)
+// والنتيجة: التقدّم يبقى 0% ولا يكتمل أبداً، والمراقب يظن أن التحميل متوقف.
 struct BgftProgress {
-    uint32_t bits; int32_t errorResult;
+    uint16_t bits; int16_t errorResult;
     uint32_t length, transferred, lengthTotal, transferredTotal;
     uint32_t numIndex, numTotal, restSec, restSecTotal;
     int32_t preparingPercent, localCopyPercent;
     char spare[64];
 };
+// حماية وقت البناء: إذا تغيّرت البنية مستقبلاً يفشل البناء بدل أن يعود الخطأ صامتاً
+static_assert(offsetof(BgftProgress, length) == 4, "bgft progress layout");
+static_assert(offsetof(BgftProgress, transferred) == 8, "bgft progress layout");
+static_assert(offsetof(BgftProgress, transferredTotal) == 16, "bgft progress layout");
+static_assert(offsetof(BgftProgress, preparingPercent) == 36, "bgft progress layout");
+static_assert(offsetof(BgftProgress, localCopyPercent) == 40, "bgft progress layout");
+static_assert(sizeof(BgftProgress) == 108, "bgft progress layout");
 static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ بدء التطبيق
 static std::atomic<int> gTask(-1);
 static std::atomic<bool> gDlPause(false), gDlCancel(false);   // تحكم التحميل المحلي
@@ -462,6 +480,8 @@ static int httpRequestEx(const std::string& url, int tmpl, int method,
             hHeader(q, "Range", range.c_str(), 0);
         }
         hHeader(q, "Accept-Encoding", "identity", 0);
+        hHeader(q, "User-Agent", XK_UA, 0);
+        hHeader(q, "Accept", "*/*", 0);
         int ret = hSend(q, nullptr, 0);
         if (ret < 0) {
             if (errOut) *errOut = "send failed";
@@ -1205,8 +1225,9 @@ static bool readPkgHeader(const std::string& url, unsigned char (&out)[4096]) {
 // قراءة ترويسة ملف PKG موجود على قرص PS4 (بدون شبكة)
 static bool readAt(int fd, long long off, void* out, size_t len) {
     size_t got = 0;
+    if (lseek(fd, (off_t)off, SEEK_SET) < 0) return false;
     while (got < len) {
-        ssize_t n = pread(fd, (char*)out + got, len - got, (off_t)(off + (long long)got));
+        ssize_t n = read(fd, (char*)out + got, len - got);
         if (n <= 0) return false;
         got += (size_t)n;
     }
@@ -1456,6 +1477,8 @@ static int streamRangeToFile(int& conn, int tmpl, const std::string& url,
     hHeader(q, "Range", range.c_str(), 0);
     hHeader(q, "Accept-Encoding", "identity", 0);
     hHeader(q, "Connection", "keep-alive", 0);
+    hHeader(q, "User-Agent", XK_UA, 0);
+    hHeader(q, "Accept", "*/*", 0);
     int ret = hSend(q, nullptr, 0);
     if (ret < 0) {
         if (err) *err = "send failed";
@@ -1560,6 +1583,8 @@ static std::string downloadSingle(const std::string& url, long long size, const 
             continue;
         }
         hHeader(q, "Accept-Encoding", "identity", 0);
+        hHeader(q, "User-Agent", XK_UA, 0);
+        hHeader(q, "Accept", "*/*", 0);
         int ret = hSend(q, nullptr, 0), code = 0;
         if (ret < 0 || hStatus(q, &code) < 0 || code != 200) {
             hDelReq(q);
@@ -1857,6 +1882,23 @@ static std::string downloadFile(const std::string& url, long long size, const st
         }
         for (auto& t : threads) t.join();
         if (gDlCancel) return "download: cancelled";
+        // إصلاح 9: إذا لم يصل ولا بايت بالتحميل المتوازي (خادم يرفض Range أو يقطع الاتصالات)
+        // لا نبقى على 0% — نرجع لاتصال واحد بسيط بلا Range ثم نُظهر سبباً واضحاً إذا فشل هو أيضاً.
+        if (doneBytes == 0 && gProgDone.load() == 0 && !gDlCancel) {
+            remove(sidecar.c_str());
+            for (size_t i = 0; i < doneChunk.size(); i++) doneChunk[i] = 0;
+            doneBytes = 0;
+            gProgDone = 0;
+            int fd0 = open(path.c_str(), O_WRONLY | O_TRUNC);
+            if (fd0 >= 0) close(fd0);
+            gDlStop = false;
+            setError("");
+            setErrorDetail("");
+            std::string r1 = downloadSingle(url, size, path, 0);
+            if (r1 != "OK") return r1;
+            failAr.clear();
+            failDetail.clear();
+        }
         if (!failAr.empty()) {
             if (!failDetail.empty()) setErrorDetail(failDetail);
             return dlFailAr(failAr, failDetail.empty() ? "download: failed" : failDetail);
@@ -2006,7 +2048,9 @@ static std::string install(const std::string& url, long long size, bool rangeOk,
     params.userId = user;
     params.id = contentId;
     static std::string link;
-    link = "http://" + localIp() + ":" + std::to_string(PORT) + "/m.json";
+    // إصلاح 6: المانيفست يخدمه التطبيق نفسه على نفس الجهاز — نستخدم 127.0.0.1 بدل IP الشبكة.
+    // إذا كان IP الشبكة خاطئاً (واي فاي متعدد/VPN/بلا مسار) كان نظام PS4 لا يجد المانيفست ويبقى 0%.
+    link = "http://127.0.0.1:" + std::to_string(PORT) + "/m.json";
     params.contentUrl = link.c_str();
     params.contentExUrl = "";
     params.skuId = "";
@@ -2040,15 +2084,19 @@ static std::string install(const std::string& url, long long size, bool rangeOk,
     ret = -1;
     if (isLocal) {
         // ملف موجود على الجهاز: نسجّله مباشرة في النظام
+        // إصلاح 4: الملف المحلي (المرفوع من الهاتف) يحتاج DebugDownloadRegisterPkg (تثبيت من مسار).
+        // كان الكود يجرّب RegisterTaskByStorageEx أولاً — وهي للتحميل عبر الشبكة — فتقبل المهمة
+        // وتظل بعدها على 0% بلا أي تحميل. الآن الأولوية لدالة التثبيت من مسار.
         static std::string localFile;
         localFile = url;
         gMode = 4;
         params.contentUrl = localFile.c_str();
         task = -1;
-        ret = reg(&ex, &task);
-        if (ret && (unsigned)ret != 0x80990088u && regDebug) {
+        ret = -1;
+        if (regDebug) ret = regDebug(&params, &task);
+        if (ret && (unsigned)ret != 0x80990088u) {
             task = -1;
-            ret = regDebug(&params, &task);
+            ret = reg(&ex, &task);
         }
         if (ret && (unsigned)ret != 0x80990088u) notify(hexError("local register", ret).c_str());
     } else if (!gForceLocal && (relayLink || rest)) {
@@ -2238,6 +2286,7 @@ static long long upTotal = 0;
 static std::atomic<long long> upGot(0);
 static std::atomic<bool> upOn(false);
 static std::atomic<long long> upLastByte(0);
+static std::atomic<long long> upMaxEnd(0);   // آخر إزاحة كُتبت فعلياً (للاستكمال بدون حجز مسبق)
 static std::vector<unsigned char> upFlags;
 
 static std::string statusJson();
@@ -2537,11 +2586,14 @@ static void monitor() {
     int lastTask = -2;
     int tick = 0;
     unsigned long long stallSince = 0;
+    unsigned long long lastActDone = 0, lastActMs = nowMs();
     for (;;) {
         usleep(500000);
         int task = gTask;
         int state = gState;
-        // إذا سجّل النظام مهمة تحميل ولم يبدأ نقل أي بايت خلال 60 ثانية → نجرب التحميل المباشر
+        // ===== إصلاح 2: مراقبة النشاط =====
+        // وضع 1/2: التحميل يتولاه نظام PS4. قبل الإصلاح كان الشرط يرى "0 بايت" دائماً بسبب خطأ بنية
+        // التقدّم، فكان يهدم تحميلاً سليماً بعد 60 ثانية ويحوّله لتحميل مباشر — لهذا توقفت الروابط.
         if (state == 2 && (gMode == 1 || gMode == 2) && !relayActive) {
             if (gProgDone.load() == 0) {
                 if (!stallSince) stallSince = nowMs();
@@ -2574,6 +2626,8 @@ static void monitor() {
             lastTask = task;
             last = gProgDone.load();
             lastMs = nowMs();
+            lastActDone = gProgDone.load();
+            lastActMs = nowMs();
         }
         if (relayActive && state == 2 && gMode == 2) {
             long long rs = 0;
@@ -2585,19 +2639,31 @@ static void monitor() {
             }
         }
         bool pausedNow = gPaused || gDlPause || relayPaused;
+        // ===== إصلاح 1 (تكملة): قراءة الحقول الصحيحة + دعم مرحلة النسخ/التثبيت المحلي =====
         if (task >= 0 && state == 2 && gProgress && !pausedNow) {
             BgftProgress p;
             memset(&p, 0, sizeof(p));
             if (gProgress(task, &p) == 0) {
-                unsigned long long cur = p.lengthTotal ? p.transferredTotal : p.transferred;
+                unsigned long long cur = std::max<unsigned long long>(p.transferred, p.transferredTotal);
                 unsigned long long len = p.lengthTotal ? p.lengthTotal : p.length;
+                if (len > 0 && len > gProgTotal) gProgTotal = len;
+                int pc = p.localCopyPercent > p.preparingPercent ? p.localCopyPercent
+                                                                : p.preparingPercent;
+                if (pc > 0) {
+                    gStage = 4;                        // نسخ/تثبيت من ذاكرة الجهاز: لا بايتات هنا
+                    if (cur == 0 && gProgTotal > 0) {  // نعرض النسبة حتى لا يبقى الشريط على صفر
+                        unsigned long long shown = gProgTotal * (unsigned long long)pc / 100ull;
+                        if (shown > cur) cur = shown;
+                        if (pc >= 100) { cur = gProgTotal; len = gProgTotal; }
+                    }
+                }
                 if (cur > gProgDone) gProgDone = cur;
-                if (len > 0) gProgTotal = len;
-                if (p.errorResult) {
+                if (p.errorResult != 0) {
                     char m[128];
-                    snprintf(m, sizeof(m), "فشل التحميل في النظام (0x%08X)", (unsigned)p.errorResult);
+                    snprintf(m, sizeof(m), "فشل التحميل في النظام (0x%04X)",
+                             (unsigned)(p.errorResult & 0xFFFF));
                     setError(m);
-                    snprintf(m, sizeof(m), "bgft error 0x%08X", (unsigned)p.errorResult);
+                    snprintf(m, sizeof(m), "bgft error 0x%08X", (unsigned)(p.errorResult & 0xFFFF));
                     setErrorDetail(m);
                     logFailRecord("bgft", getErrorDetail());
                     gStage = 6;
@@ -2623,10 +2689,30 @@ static void monitor() {
                         saveState();
                     }
                 }
- else if (gStage >= 3 && (p.preparingPercent > 0 || p.localCopyPercent > 0)) {
-                    gStage = 4;   // مرحلة التثبيت/النسخ المحلي
-                }
             }
+        }
+        // ===== إصلاح 3: التثبيت المحلي لا يبقى "0%" بلا نهاية =====
+        // النظام أحياناً يقبل تسجيل المهمة ثم لا يعطي أي تقدّم (لعبة مثبتة مسبقاً/مساحة/نوع ملف).
+        // نكتشف ذلك ونُظهر سبباً واضحاً بدل التعليق الصامت.
+        {
+            unsigned long long nowA = nowMs();
+            unsigned long long doneNow = gProgDone.load();
+            if (doneNow != lastActDone) { lastActDone = doneNow; lastActMs = nowA; }
+            unsigned long long limit = (gStage == 4) ? 600000ull : 300000ull;
+            if (state == 2 && !pausedNow && gMode == 4 && nowA - lastActMs > limit) {
+                int t = gTask;
+                if (t >= 0) { if (gStop) gStop(t); if (gRemove) gRemove(t); }
+                gTask = -1;
+                gStage = 6;
+                gState = 4;
+                setError("التثبيت واقف على 0% — اضغط إعادة المحاولة (تأكد من وجود مساحة كافية وأن اللعبة غير مثبتة)");
+                setErrorDetail("local install stalled: system task gives no progress");
+                logFailRecord("install", "local install stalled");
+                notify("install stalled - press retry");
+                lastActMs = nowA;
+                saveState();
+            }
+            if (state != 2) { lastActMs = nowA; lastActDone = doneNow; }
         }
         unsigned long long now = nowMs();
         unsigned long long cur = gProgDone;
@@ -3008,7 +3094,8 @@ static void startRelay(int c, const std::string& req) {
         else safeName += '_';
     }
     if (safeName.empty()) safeName = "game.pkg";
-    std::string url = "http://" + localIp() + ":" + std::to_string(PORT) + "/f/" +
+    // إصلاح 7: نفس السبب — نظام PS4 يسحب الملف من التطبيق على نفس الجهاز
+    std::string url = "http://127.0.0.1:" + std::to_string(PORT) + "/f/" +
                       std::to_string(id) + "/" + safeName;
     {
         std::lock_guard<std::mutex> lock(queueLock);
@@ -3150,7 +3237,11 @@ static void upLoadMeta() {
     int ch;
     while ((ch = fgetc(f)) != EOF && ch != '\n') flags.push_back(ch == '1' ? 1 : 0);
     fclose(f);
-    if (total <= 0 || upFileLen() != total) return;
+    {
+        long long flen = upFileLen();
+        if (total <= 0 || flen < 0) return;
+        if (flen != total && upMaxEnd.load() < total) return;
+    }
     int chunks = upChunkCount(total);
     if ((int)flags.size() != chunks) flags.assign((size_t)chunks, 0);
     long long done = 0;
@@ -3214,11 +3305,23 @@ static void apiUpStart(int c, const std::string& req) {
             reply(c, "500 Internal Server Error", "تعذر إنشاء ملف الرفع على PS4");
             return;
         }
+        // إصلاح 5: لم نعد نفشل الرفع إذا رفض النظام الحجز المسبق للملف.
+        // كثير من إصدارات نظام PS4 لا تدعم الملفات المتفرقة، وكان ftruncate يفشل فيوقف الرفع على 0%.
+        errno = 0;
         int tr = ftruncate(fd, (off_t)size);   // نحفظ الحجم الكامل حتى يعمل الاستكمال بعد الانقطاع
+        int trErr = errno;
         close(fd);
-        if (tr != 0) {
-            reply(c, "507 Insufficient Storage", "المساحة الحرة على PS4 غير كافية لهذا الملف");
-            return;
+        if (tr == 0) {
+            upMaxEnd = size;
+        } else {
+            upMaxEnd = 0;                      // سنكتب بالقطع على الإزاحات ونحسب النهاية بأنفسنا
+            logFailRecord("upload", "ftruncate failed errno=" + std::to_string(trErr));
+            int fd2 = open(UP_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (fd2 < 0) {
+                reply(c, "507 Insufficient Storage", "المساحة الحرة على PS4 غير كافية لهذا الملف");
+                return;
+            }
+            close(fd2);
         }
         oldFlags.assign((size_t)upChunkCount(size), 0);
     }
@@ -3278,12 +3381,18 @@ static void apiUpData(int c, const std::string& req) {
     long long off = idx * UP_CHUNK;
     long long need = (total > 0 && idx >= 0 && off < total) ? std::min<long long>(UP_CHUNK, total - off) : -1;
     if (!upOn || he == std::string::npos || need <= 0 || len != need) {
-        reply(c, "400 Bad Request", "طلب رفع غير صالح");
+        std::string why = "E1 chunk rejected on=" + std::to_string((int)upOn) + " idx=" + std::to_string(idx) +
+                          " len=" + std::to_string(len) + " need=" + std::to_string(need) +
+                          " hdr=" + std::to_string((int)(he != std::string::npos));
+        logFailRecord("upload", why);
+        reply(c, "400 Bad Request", why);
         return;
     }
     int fd = open(UP_FILE, O_WRONLY | O_CREAT, 0777);
     if (fd < 0) {
-        reply(c, "500 Internal Server Error", "تعذر فتح ملف الرفع");
+        std::string why = "E2 open errno=" + std::to_string(errno);
+        logFailRecord("upload", why);
+        reply(c, "500 Internal Server Error", why);
         return;
     }
     int rbuf = 4 * 1024 * 1024;
@@ -3293,8 +3402,10 @@ static void apiUpData(int c, const std::string& req) {
     std::vector<char> buf((size_t)256 * 1024);
     size_t bodyStart = he + 4, bodyLen = req.size() - bodyStart, cur = 0;
     long long got = 0;
-    bool ok = true;
-    while (got < need) {
+    const char* at = "seek";
+    errno = 0;
+    bool ok = lseek(fd, (off_t)off, SEEK_SET) >= 0;   // lseek + write بدل pwrite
+    while (ok && got < need) {
         long long take;
         if (cur < bodyLen) {
             take = (long long)std::min<size_t>(bodyLen - cur, std::min<size_t>(buf.size(), (size_t)(need - got)));
@@ -3303,23 +3414,28 @@ static void apiUpData(int c, const std::string& req) {
         } else {
             size_t want = (size_t)std::min<long long>((long long)buf.size(), need - got);
             int n = (int)recv(c, buf.data(), want, 0);
-            if (n <= 0) { ok = false; break; }
+            if (n <= 0) { ok = false; at = "recv"; break; }
             take = n;
         }
         if (take <= 0) { ok = false; break; }
         long long w = 0;
         while (w < take) {
-            ssize_t k = pwrite(fd, buf.data() + w, (size_t)(take - w), (off_t)(off + got + w));
-            if (k <= 0) { ok = false; break; }
+            ssize_t k = write(fd, buf.data() + w, (size_t)(take - w));
+            if (k <= 0) { ok = false; at = "write"; break; }
             w += (long long)k;
         }
         if (!ok) break;
         got += take;
         upLastByte = nowMs();
     }
+    int err = errno;
     close(fd);
+    if (ok && got == need && off + got > upMaxEnd.load()) upMaxEnd = off + got;
     if (!ok || got != need) {
-        reply(c, "400 Bad Request", "انقطع الرفع");
+        std::string why = std::string("E3 ") + at + " errno=" + std::to_string(err) +
+                          " got=" + std::to_string(got) + "/" + std::to_string(need);
+        logFailRecord("upload", why);
+        reply(c, "400 Bad Request", why);
         return;
     }
     long long done = 0;
@@ -3347,7 +3463,8 @@ static void apiUpFinish(int c, const std::string& req) {
         for (size_t i = 0; i < upFlags.size(); i++)
             if (!upFlags[i]) { all = false; break; }
     }
-    if (total <= 0 || !all || upFileLen() != total) {
+    long long flen = upFileLen();
+    if (total <= 0 || !all || (flen != total && upMaxEnd.load() < total)) {
         reply(c, "409 Conflict", "لم يكتمل نقل الملف بعد");
         return;
     }
@@ -3691,7 +3808,7 @@ async function beginUpload(){
     const now=Date.now(), dt=(now-up.lastT)/1000;
     if(dt>=0.4){ up.speed=(up.loaded-up.lastBytes)/dt; up.lastBytes=up.loaded; up.lastT=now; renderUpload(); }
   },500);
-  let failed=false;
+  let failed=false, why='';
   const worker=async function(){
     while(pending.length && !up.stop && !failed){
       const idx=pending.shift();
@@ -3700,7 +3817,7 @@ async function beginUpload(){
       let ok=false;
       for(let a=0;a<5 && !ok && !up.stop;a++){
         try{ await sendChunk(blob, idx); ok=true; }
-        catch(e){ await sleep(600); }
+        catch(e){ why=e.message||String(e); await sleep(600); }
       }
       if(!ok) failed=true;
     }
@@ -3711,7 +3828,7 @@ async function beginUpload(){
   clearInterval(timer);
   up.busy=false; $('bUp').disabled=false; $('bStop').style.display='none';
   if(up.stop){ $('upMsg').textContent='تم إيقاف النقل'; $('upMsg').className='msg bad'; return; }
-  if(failed){ $('upMsg').textContent='انقطع النقل — اضغط «رفع وتثبيت» مرة ثانية ليُكمل من حيث توقف'; $('upMsg').className='msg bad'; return; }
+  if(failed){ $('upMsg').textContent='انقطع النقل ['+why+'] — اضغط «رفع وتثبيت» مرة ثانية ليُكمل من حيث توقف'; $('upMsg').className='msg bad'; return; }
   up.loaded=up.size; renderUpload();
   try{
     const r=await fetch('/api/upfinish',{method:'POST'});
@@ -9174,7 +9291,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v23");
+    notify("1 start v24 fix2");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
