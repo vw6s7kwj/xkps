@@ -1496,7 +1496,18 @@ static void install(const std::string& url) {
     stage("register task");
     ret = -1;
     // استدعاء debug يوقف التطبيق على هذا الجهاز، لذا نستخدمه فقط إذا لم توجد دالة url
-    if (regUrl) { stage("register: url"); ret = regUrl(&p, &task); }
+    if (regUrl) {
+        stage("register: url");
+        ret = regUrl(&p, &task);
+        if ((unsigned)ret == 0x80990004u) {   // رفض m.json، نجرب رابط ملف PKG نفسه
+            static std::string direct;
+            direct = pieceUrl;
+            p.contentUrl = direct.c_str();
+            task = -1;
+            stage("register: url direct");
+            ret = regUrl(&p, &task);
+        }
+    }
     else if (regDebug) { stage("register: debug"); ret = regDebug(&p, &task); }
     if (ret) { failJob("فشل تسجيل التحميل", "register", ret); return; }
     stage("start task");
