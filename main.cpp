@@ -1370,35 +1370,32 @@ static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
 static bool downloadFile(const std::string& url, unsigned long long size, const std::string& path) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
-    PkgStreamStop guard;
-    gStreamOn = true;
-    gStream.start(url, size);
+    const size_t chunk = 1 << 20;
+    std::vector<unsigned char> buf(chunk);
     gTotal = size;
     unsigned long long done = 0, mark = 0;
     auto since = std::chrono::steady_clock::now();
     const char* error = nullptr;
-    for (unsigned long long idx = 0; idx < gStream.count() && !error; ) {
+    int fails = 0;
+    while (done < size && !error) {
         int cmd = gCmd.exchange(0);
         if (cmd == 1) { gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused"); }
         else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
         else if (cmd == 3) { error = "تم إلغاء التحميل"; break; }
         if (gPaused) { usleep(200 * 1000); continue; }
-        std::shared_ptr<std::vector<unsigned char>> buf;
-        {
-            std::unique_lock<std::mutex> l(gStream.mtx);
-            auto it = gStream.ready.find(idx);
-            if (it == gStream.ready.end()) {
-                if (gStream.failed) { error = "انقطع التنزيل أو السيرفر لا يدعم Range"; break; }
-                gStream.cv.wait_for(l, std::chrono::milliseconds(200));
-                continue;
-            }
-            buf = it->second;
-            gStream.ready.erase(it);
+        size_t want = size - done < chunk ? (size_t)(size - done) : chunk;
+        long long len = -1;
+        size_t got = 0;
+        std::string err;
+        int code = httpRequestEx(url, -1, 0, buf.data(), want, done, &len, &got, nullptr, &err);
+        if (!((code == 206 || (code == 200 && done == 0 && want == size)) && got == want)) {
+            if (++fails >= 10) error = "انقطع التنزيل أو السيرفر لا يدعم Range";
+            else sleep(2);
+            continue;
         }
-        if (fwrite(buf->data(), 1, buf->size(), f) != buf->size()) { error = "فشل الكتابة — تأكد من المساحة"; break; }
-        done += buf->size();
-        gStream.readChunk.store(++idx);
-        gStream.cv.notify_all();
+        fails = 0;
+        if (fwrite(buf.data(), 1, got, f) != got) { error = "فشل الكتابة — تأكد من المساحة"; break; }
+        done += got;
         gDone = done;
         auto now = std::chrono::steady_clock::now();
         long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
@@ -1451,6 +1448,7 @@ static void install(const std::string& url) {
     if (size > 100ULL << 30) { say("الملف أكبر من 100GB — مرفوض", "REFUSED: over 100GB"); return; }
     stage("read meta");
     readMeta(url, h);
+    stage("meta ok");
     {
         std::string cat;
         { std::lock_guard<std::mutex> l(jobLock); cat = gCategory; }
@@ -1469,125 +1467,17 @@ static void install(const std::string& url) {
         if (c == '"' || c == '\\' || (unsigned char)c <= 32) { say("الرابط يحتوي رموزًا غير صالحة", "FAILED: bad link"); return; }
         safe += c;
     }
-    stage("jailbreak");
     if (!jailbreak()) { say("فعّل GoldHEN", "FAILED: jailbreak"); return; }
-    stage("load modules");
-    int util = loadInternal(0x80000014, "libSceAppInstUtil");
-    int bgft = loadInternal(0x8000002A, "libSceBgft");
-    int users = loadModule("libSceUserService.sprx");
-    int (*appInit)() = nullptr;
-    int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
-    int (*regStorage)(OrbisBgftDownloadParamEx*, int*) = nullptr;
-    int (*start)(int) = nullptr;
-    int (*progress)(int, BgftProgress*) = nullptr;
-    int (*userInit)(void*) = nullptr;
-    int (*getUser)(int*) = nullptr;
-    symbol(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", regStorage);
-    if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", progress))
-        symbol(bgft, "sceBgftServiceIntDownloadGetProgress", progress);
-    if (!symbol(util, "sceAppInstUtilInitialize", appInit) || !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
-        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) || !regStorage ||
-        !symbol(users, "sceUserServiceInitialize", userInit) || !symbol(users, "sceUserServiceGetForegroundUser", getUser)) {
-        say("خدمات التثبيت غير متاحة", "FAILED: system functions"); return;
-    }
-    int (*pauseTask)(int) = nullptr;
-    int (*resumeTask)(int) = nullptr;
-    int (*stopTask)(int) = nullptr;
-    int (*removeTask)(int) = nullptr;
-    if (!symbol(bgft, "sceBgftServiceDownloadPauseTask", pauseTask)) symbol(bgft, "sceBgftServiceIntDownloadPauseTask", pauseTask);
-    if (!symbol(bgft, "sceBgftServiceDownloadResumeTask", resumeTask)) symbol(bgft, "sceBgftServiceIntDownloadResumeTask", resumeTask);
-    if (!symbol(bgft, "sceBgftServiceDownloadStopTask", stopTask)) symbol(bgft, "sceBgftServiceIntDownloadStopTask", stopTask);
-    if (!symbol(bgft, "sceBgftServiceIntDownloadUnregisterTask", removeTask)) symbol(bgft, "sceBgftServiceDownloadUnregisterTask", removeTask);
-    static bool ready = false;
-    int ret = 0;
-    stage("init services");
-    if (!ready) {
-        static OrbisBgftInitParams init;
-        init.heapSize = 1024 * 1024;
-        init.heap = static_cast<decltype(init.heap)>(calloc(1, init.heapSize));
-        if ((ret = appInit())) { failJob("فشل التهيئة", "AppInstUtil", ret); return; }
-        if ((ret = bgftInit(&init))) { failJob("فشل التهيئة", "BGFT init", ret); return; }
-        userInit(nullptr);
-        ready = true;
-    }
-    OrbisBgftDownloadParam p;
-    memset(&p, 0, sizeof(p));
-    if ((ret = getUser(&p.userId))) { failJob("تعذر تحديد المستخدم", "user", ret); return; }
-    // 1) تنزيل الملف كاملاً إلى التخزين
     std::string name;
     for (const char* c = id; *c; c++) if (isalnum((unsigned char)*c) || *c == '-' || *c == '_') name += *c;
-    const std::string file = "/data/xkps_" + name + ".pkg", part = file + ".part";
-    stage("download to storage");
+    mkdir("/data/pkg", 0777);
+    const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
+    stage("download start");
     if (!downloadFile(safe, size, part)) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
-
-    // 2) التثبيت من التخزين
-    static std::string local;
-    local = "/user" + file;   // خدمة النظام ترى /data تحت /user/data
-    p.entitlementType = 5;
-    p.id = id;
-    p.contentName = id;
-    p.contentUrl = local.c_str();
-    p.contentExUrl = p.iconPath = p.skuId = p.releaseDate = p.packageSubType = "";
-    p.playgoScenarioId = "0";
-    p.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
-    p.packageType = "PS4GD";
-    p.packageSize = (unsigned long)size;
-    OrbisBgftDownloadParamEx ex;
-    memset(&ex, 0, sizeof(ex));
-    ex.params = p;
-    int task = -1;
-    stage("register: storage");
-    ret = regStorage(&ex, &task);
-    if (ret) { failJob("فشل تسجيل التثبيت", "register storage", ret); return; }
-    stage("start task");
-    if ((ret = start(task))) { failJob("فشل بدء التحميل", "start", ret); return; }
-    gDone = 0; gSpeed = 0;
-    say("بدأ التثبيت — تابع إشعارات PS4", "install started");
-    unsigned long long last = 0;
-    int idle = 0, step = 0;
-    for (; progress;) {
-        for (int tick = 0; tick < 10; tick++) {
-            usleep(500 * 1000);
-            int cmd = gCmd.exchange(0);
-            if (cmd == 1 && pauseTask && !pauseTask(task)) {
-                gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused");
-            } else if (cmd == 2 && resumeTask && !resumeTask(task)) {
-                gPaused = false; say("تم الاستئناف", "resumed");
-            } else if (cmd == 3) {
-                if (stopTask && !stopTask(task)) {
-                    if (removeTask) removeTask(task);
-                    gDone = 0; gTotal = 0; gSpeed = 0; gPaused = false;
-                    say("تم إلغاء التحميل", "cancelled"); return;
-                }
-                say("تعذر الإلغاء — ألغه من إشعارات PS4", "cancel failed");
-            } else if (cmd) say("الأمر غير متاح على هذا الجهاز", "command failed");
-        }
-        if (gPaused) continue;
-        BgftProgress g;
-        memset(&g, 0, sizeof(g));
-        if ((ret = progress(task, &g))) { failJob("تعذر قراءة التقدم", "progress", ret); return; }
-        if (g.errorResult) { failJob("خطأ من النظام", "BGFT", g.errorResult & 0xFFFF); return; }
-        unsigned long long done = std::max(g.transferred, g.transferredTotal);   // 64-bit
-        unsigned long long len = g.lengthTotal ? g.lengthTotal : g.length;
-        gSpeed = done > last && last ? (done - last) / 5 : 0;
-        gDone = done; gTotal = len;
-        int pct = len ? (int)(done * 100 / len) : 0;
-        {
-            std::lock_guard<std::mutex> l(jobLock);
-            char s[200];
-            unsigned long long eta = gSpeed && len > done ? (len - done) / gSpeed : 0;
-            snprintf(s, sizeof(s), "التحميل %d%% — %.2f / %.2f GB — %.2f MB/s — المتبقي %lluh %02llum",
-                     pct, done / 1073741824.0, len / 1073741824.0, gSpeed / 1048576.0, eta / 3600, eta / 60 % 60);
-            status = s;
-        }
-        if (len && done >= len) { gSpeed = 0; if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); } say("اكتمل التحميل — تابع التثبيت من الإشعارات", "download complete"); return; }
-        if (pct >= step + 10) { step = pct / 10 * 10; notify(("download " + std::to_string(step) + "%").c_str()); }
-        idle = done == last ? idle + 5 : 0;
-        last = done;
-        if (idle == 60) say("لا توجد بيانات منذ دقيقة", "STUCK: no data for 60s, " + std::to_string(done >> 20) + " MB");
-    }
+    if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
+    say("اكتمل التنزيل — ثبّته من GoldHEN Package Installer", "saved to /data/pkg");
 }
 
 static bool directPkgLink(const std::string& u) {
