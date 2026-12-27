@@ -3566,20 +3566,12 @@ button:disabled{opacity:.35}
 .btn-d{background:#1a2220;color:#fff;border:1px solid var(--line)}
 .btn-r{background:#2a0c0c;color:#ff8a8a;border:1px solid #5a1a1a}
 .btn-y{background:#2a2008;color:#ffd27a;border:1px solid #5a4a1a}
-.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
-.tab{background:#0e1712;border:1px solid var(--line);color:var(--dim);border-radius:12px;padding:12px;text-align:center;font-weight:700;font-size:14px}
-.tab.on{background:#0c2a19;color:var(--grn);border-color:var(--grn2)}
-.pane{display:none;margin-top:12px}
-.pane.on{display:block}
 input[type=text]{width:100%;background:#050a07;border:1px solid var(--line);border-radius:12px;color:#fff;padding:14px;font-size:15px;direction:ltr;outline:none}
 input[type=text]:focus{border-color:var(--grn)}
-input[type=file]{width:100%;color:var(--dim);font-size:13px;padding:8px 0}
 .btn-full{width:100%;margin-top:10px}
 .note{font-size:12px;color:var(--dim);line-height:1.6;margin-top:8px}
 .msg{font-size:13px;margin-top:8px;min-height:18px;color:var(--grn)}
 .msg.bad{color:var(--red)}
-.upl{display:none;margin-top:12px}
-.upl.show{display:block}
 .small{font-size:12px;color:var(--dim)}
 .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(30px);background:#0c2a19;border:1px solid var(--grn2);color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:9;max-width:90%;text-align:center}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -3589,10 +3581,18 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
 </head>
 <body>
 <div style="display:flex;justify-content:space-between;align-items:flex-start">
-  <div><h1>XKPS</h1><div class="sub">أداة تثبيت PKG من الهاتف إلى PS4</div></div>
+  <div><h1>XKPS</h1><div class="sub">إرسال روابط PKG من الهاتف إلى PS4</div></div>
   <div style="font-size:26px">🎮</div>
 </div>
 <div class="conn"><span id="dot" class="dot"></span><span id="connTxt">جارٍ الاتصال بـ PS4...</span></div>
+
+  <div class="card">
+    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">يدعم HTTP / HTTPS و MediaFire و AkiraBox وروابط التحميل المباشرة لملف PKG</div>
+    <input id="url" type="text" inputmode="url" autocomplete="off" placeholder="https://example.com/game.pkg" onkeydown="if(event.key==='Enter')sendLink()">
+    <button id="bSend" class="btn-g btn-full" onclick="sendLink()">🚀 إرسال الرابط إلى PS4</button>
+    <div id="linkMsg" class="msg"></div>
+    <div class="note">بعد إرسال الرابط يتولى PS4 التحميل والتثبيت في الخلفية — يمكنك إغلاق هذه الصفحة.</div>
+  </div>
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
@@ -3621,61 +3621,22 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
   </div>
 </div>
 
-<div class="tabs">
-  <div id="tabLink" class="tab on" onclick="showTab(0)">إرسال رابط</div>
-  <div id="tabFile" class="tab" onclick="showTab(1)">رفع ملف من الهاتف</div>
-</div>
-
-<div id="paneLink" class="pane on">
-  <div class="card">
-    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">يدعم HTTP / HTTPS و MediaFire و AkiraBox وروابط التحميل المباشرة لملف PKG — إذا طلب AkiraBox تحقق Captcha استخدم «رفع ملف من الهاتف»</div>
-    <input id="url" type="text" inputmode="url" autocomplete="off" placeholder="https://example.com/game.pkg" onkeydown="if(event.key==='Enter')sendLink()">
-    <button id="bSend" class="btn-g btn-full" onclick="sendLink()">🚀 إرسال الرابط إلى PS4</button>
-    <div id="linkMsg" class="msg"></div>
-    <div class="note">بعد إرسال الرابط يتولى PS4 التحميل والتثبيت في الخلفية — يمكنك إغلاق هذه الصفحة.</div>
-  </div>
-</div>
-
-<div id="paneFile" class="pane">
-  <div class="card">
-    <div style="font-size:13px;color:var(--dim);margin-bottom:8px">اختر ملف PKG من هاتفك — يُنقل مباشرة إلى ذاكرة PS4 ثم يُثبَّت (بدون حفظ نسخة على الهاتف)</div>
-    <input id="file" type="file" accept=".pkg" onchange="onPick()">
-    <div id="fileInfo" class="small">لم يتم اختيار ملف</div>
-    <button id="bUp" class="btn-g btn-full" onclick="beginUpload()">⬆ رفع وتثبيت</button>
-    <button id="bStop" class="btn-r btn-full" onclick="stopUpload()" style="display:none">✕ إيقاف النقل</button>
-    <div id="upMsg" class="msg"></div>
-    <div id="upl" class="upl">
-      <div class="bar"><i id="ubar"></i></div>
-      <div style="display:flex;justify-content:space-between" class="small">
-        <span id="upPct">0%</span><span id="upSpd">0 B/s</span>
-      </div>
-      <div class="note">أبقِ هذه الصفحة مفتوحة حتى ينتهي النقل. إذا انقطع الاتصال اضغط «رفع وتثبيت» مرة ثانية — يكمل من حيث توقف.</div>
-    </div>
-  </div>
-</div>
-
 <div class="note" style="text-align:center;margin-top:16px">لا تغلق تطبيق XKPS على PS4 أثناء التثبيت</div>
 <div id="toast" class="toast"></div>
 
 <script>
 const $=id=>document.getElementById(id);
 let S=null;
-let up={file:null,size:0,chunk:8388608,busy:false,stop:false,prog:{},loaded:0,speed:0,lastBytes:0,lastT:0};
 
 function fmtB(n){n=Number(n)||0;if(n<0)n=0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(i>1?2:1):Math.round(n))+' '+u[i]}
 function fmtSpd(b){b=Number(b)||0;if(b<=0)return '0 B/s';return fmtB(b)+'/s'}
 function fmtT(s){if(s===null||s===undefined||s<0||!isFinite(s))return '—';s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':'+String(m).padStart(2,'0'):String(m))+':'+String(x).padStart(2,'0')}
-function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2200)}
 
 function setConn(ok){
   $('dot').className='dot'+(ok?' on':'');
   $('connTxt').textContent=ok?'متصل بـ PS4':'تعذر الاتصال بالـ PS4 — تحقق من الشبكة';
   $('ps4').textContent=ok?'متصل':'غير متصل';
-}
-function showTab(i){
-  $('tabLink').classList.toggle('on',i===0);$('tabFile').classList.toggle('on',i===1);
-  $('paneLink').classList.toggle('on',i===0);$('paneFile').classList.toggle('on',i===1);
 }
 function render(s){
   S=s;
@@ -3700,18 +3661,6 @@ function render(s){
   $('bResume').disabled=!(s.state===2&&s.paused);
   $('bRetry').disabled=!(s.state===4||s.state===0&&false);
   $('bCancel').disabled=!running;
-  renderUpload();
-}
-function renderUpload(){
-  const srv=(S&&S.up)||{};
-  const size=up.size||Number(srv.size)||0;
-  if(!size) return;
-  const done=Math.max(up.loaded, Number(srv.done)||0);
-  const pct=Math.min(100, done*100/size);
-  $('upl').classList.add('show');
-  $('ubar').style.width=pct+'%';
-  $('upPct').textContent=Math.round(pct)+'% ('+fmtB(done)+' / '+fmtB(size)+')';
-  $('upSpd').textContent=fmtSpd(up.speed);
 }
 async function poll(){
   try{
@@ -3743,111 +3692,6 @@ async function sendLink(){
   }catch(e){$('linkMsg').textContent='تعذر الاتصال بالـ PS4';$('linkMsg').className='msg bad'}
   $('bSend').disabled=false;
 }
-function onPick(){
-  const f=$('file').files[0];
-  if(!f){$('fileInfo').textContent='لم يتم اختيار ملف';return}
-  up.file=f; up.size=f.size;
-  $('fileInfo').textContent=f.name+' — '+fmtB(f.size);
-  $('upMsg').textContent='';$('upMsg').className='msg';
-  $('upl').classList.remove('show');
-}
-function sendChunk(blob, idx){
-  return new Promise((res,rej)=>{
-    const xhr=new XMLHttpRequest();
-    xhr.open('POST','/api/updata?idx='+idx,true);
-    xhr.setRequestHeader('Content-Type','application/octet-stream');
-    if(up.prog[idx]){ up.loaded -= up.prog[idx]; up.prog[idx]=0; }
-    xhr.upload.onprogress=function(e){
-      const prev=up.prog[idx]||0;
-      up.prog[idx]=e.loaded;
-      up.loaded += (e.loaded - prev);
-      renderUpload();
-    };
-    xhr.onload=function(){
-      if(xhr.status===200){
-        const prev=up.prog[idx]||0;
-        if(blob.size>prev){ up.prog[idx]=blob.size; up.loaded += (blob.size-prev); }
-        res();
-      } else rej(new Error(xhr.responseText||('HTTP '+xhr.status)));
-    };
-    xhr.onerror=function(){rej(new Error('net'))};
-    xhr.ontimeout=function(){rej(new Error('timeout'))};
-    xhr.send(blob);
-  });
-}
-async function beginUpload(){
-  const f=$('file').files[0];
-  if(!f){toast('اختر ملف PKG أولاً');return}
-  if(!f.name.toLowerCase().endsWith('.pkg')){ if(!confirm('الملف لا ينتهي بـ .pkg — المتابعة؟'))return; }
-  if(S && (S.state===1||S.state===2) && S.mode!==4){
-    if(!confirm('يوجد تحميل آخر قيد التنفيذ على PS4 — إيقافه وبدء نقل هذا الملف؟'))return;
-  }
-  up.file=f; up.size=f.size; up.busy=true; up.stop=false; up.prog={}; up.loaded=0; up.speed=0;
-  $('bUp').disabled=true; $('bStop').style.display='block';
-  $('upMsg').textContent='جارٍ تجهيز النقل...'; $('upMsg').className='msg';
-  let info=null;
-  try{
-    const r=await fetch('/api/upstart?resume=1&size='+f.size+'&name='+encodeURIComponent(f.name),{method:'POST'});
-    const t=await r.text();
-    if(!r.ok) throw new Error(t||('HTTP '+r.status));
-    info=JSON.parse(t);
-  }catch(e){
-    $('upMsg').textContent='تعذر بدء النقل: '+(e.message||e); $('upMsg').className='msg bad';
-    up.busy=false; $('bUp').disabled=false; $('bStop').style.display='none'; return;
-  }
-  up.chunk=Number(info.chunk)||8388608;
-  const total=Number(info.chunks)||Math.ceil(f.size/up.chunk);
-  const doneIdx={}; (info.doneIdx||[]).forEach(function(i){doneIdx[i]=1});
-  const pending=[];
-  for(let i=0;i<total;i++) if(!doneIdx[i]) pending.push(i);
-  up.loaded=Number(info.done)||0;
-  up.lastBytes=up.loaded; up.lastT=Date.now(); up.speed=0;
-  $('upl').classList.add('show');
-  $('upMsg').textContent='جارٍ النقل إلى PS4 — أبقِ الصفحة مفتوحة'; $('upMsg').className='msg';
-  const timer=setInterval(function(){
-    const now=Date.now(), dt=(now-up.lastT)/1000;
-    if(dt>=0.4){ up.speed=(up.loaded-up.lastBytes)/dt; up.lastBytes=up.loaded; up.lastT=now; renderUpload(); }
-  },500);
-  let failed=false, why='';
-  const worker=async function(){
-    while(pending.length && !up.stop && !failed){
-      const idx=pending.shift();
-      const st=idx*up.chunk, en=Math.min(f.size, st+up.chunk);
-      const blob=f.slice(st,en);
-      let ok=false;
-      for(let a=0;a<5 && !ok && !up.stop;a++){
-        try{ await sendChunk(blob, idx); ok=true; }
-        catch(e){ why=e.message||String(e); await sleep(600); }
-      }
-      if(!ok) failed=true;
-    }
-  };
-  const nw=Math.min(3, Math.max(1, pending.length));
-  const ws=[]; for(let i=0;i<nw;i++) ws.push(worker());
-  await Promise.all(ws);
-  clearInterval(timer);
-  up.busy=false; $('bUp').disabled=false; $('bStop').style.display='none';
-  if(up.stop){ $('upMsg').textContent='تم إيقاف النقل'; $('upMsg').className='msg bad'; return; }
-  if(failed){ $('upMsg').textContent='انقطع النقل ['+why+'] — اضغط «رفع وتثبيت» مرة ثانية ليُكمل من حيث توقف'; $('upMsg').className='msg bad'; return; }
-  up.loaded=up.size; renderUpload();
-  try{
-    const r=await fetch('/api/upfinish',{method:'POST'});
-    const t=await r.text();
-    if(!r.ok) throw new Error(t||('HTTP '+r.status));
-    $('upMsg').textContent='اكتمل النقل ✔ — جارٍ التثبيت على PS4'; $('upMsg').className='msg';
-  }catch(e){
-    $('upMsg').textContent='تعذر بدء التثبيت: '+(e.message||e); $('upMsg').className='msg bad';
-  }
-}
-async function stopUpload(){
-  up.stop=true;
-  try{ await fetch('/api/upcancel',{method:'POST'}); }catch(e){}
-  $('upMsg').textContent='تم إيقاف النقل'; $('upMsg').className='msg bad';
-  $('bStop').style.display='none'; $('bUp').disabled=false; up.busy=false;
-}
-window.addEventListener('beforeunload',function(e){
-  if(up.busy){e.preventDefault();e.returnValue='';return ''}
-});
 (function init(){
   const u=localStorage.getItem('xkps_last_url');
   if(u)$('url').value=u;
