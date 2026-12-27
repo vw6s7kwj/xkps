@@ -1135,8 +1135,8 @@ static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
 // اتصال واحد مفتوح يبقى يقرأ بدل اتصال جديد لكل قطعة
 struct DlStream {
     int c = -1, q = -1;
-    int tmpl = -1;                // قالب خاص بكل خيط (-1 = القالب العام)
     unsigned long long end = 0;   // نهاية الجزء المطلوب (غير شاملة)
+    int err = 0, http = 0;        // سبب آخر فشل
     void close() {
         if (q >= 0) hDelReq(q);
         if (c >= 0) hDelConn(c);
@@ -1144,10 +1144,11 @@ struct DlStream {
     }
     bool open(const std::string& url, unsigned long long from, unsigned long long size) {
         close();
+        err = http = 0;
         // أجزاء 256MB حتى لا نعتمد على أطوال أكبر من 4GB في طلب واحد
         const unsigned long long seg = 256ull << 20;
         end = size - from < seg ? size : from + seg;
-        c = hConn(tmpl < 0 ? hTemplate : tmpl, url.c_str(), 0);
+        c = hConn(hTemplate, url.c_str(), 0);
         if (c >= 0) q = hReq(c, 0, url.c_str(), 0);
         if (q >= 0) {
             std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(end - 1);
@@ -1156,7 +1157,9 @@ struct DlStream {
             hHeader(q, "User-Agent", XK_UA, 0);
             hHeader(q, "Accept", "*/*", 0);
             int code = 0;
-            if (hSend(q, nullptr, 0) >= 0 && hStatus(q, &code) >= 0) {
+            err = hSend(q, nullptr, 0);
+            if (err >= 0 && hStatus(q, &code) >= 0) {
+                http = code;
                 if (code == 206) return true;
                 if (code == 200 && from == 0) { end = size; return true; }   // السيرفر يرسل الملف كاملاً
             }
@@ -1167,26 +1170,50 @@ struct DlStream {
 };
 
 static bool downloadFile(const std::string& url, unsigned long long size, const std::string& path) {
-    FILE* f = fopen(path.c_str(), "wb");
+    const std::string temp = path + ".resume", info = temp + ".info";
+    const std::string key = std::to_string(size) + " " + url;
+    bool same = false;
+    if (FILE* i = fopen(info.c_str(), "rb")) {
+        std::string old(key.size() + 1, 0);
+        old.resize(fread(&old[0], 1, old.size(), i));
+        same = old == key;
+        fclose(i);
+    }
+    FILE* f = fopen(temp.c_str(), same ? "ab" : "wb");
+    unsigned long long have = 0;
+    if (f && same && !fseeko(f, 0, SEEK_END)) {
+        off_t at = ftello(f);
+        if (at > 0 && (unsigned long long)at <= size) have = (unsigned long long)at;
+        else if (at != 0) { fclose(f); f = fopen(temp.c_str(), "wb"); }
+    }
+    if (FILE* i = fopen(info.c_str(), "wb")) { fwrite(key.data(), 1, key.size(), i); fclose(i); }
     if (!f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
     const size_t chunk = 1 << 20;
     std::vector<unsigned char> buf(chunk);
     gTotal = size;
-    unsigned long long done = 0, mark = 0;
+    unsigned long long done = have, mark = have;
+    gDone = done;
+    if (have) stage("resume download");
     auto since = std::chrono::steady_clock::now();
     const auto began = since;
     const char* error = nullptr;
+    bool discard = false;       // نحذف الملف الناقص فقط عند الإلغاء أو فشل الكتابة
     int fails = 0;
     DlStream net;
     while (done < size && !error) {
         int cmd = gCmd.exchange(0);
         if (cmd == 1) { gPaused = true; gSpeed = 0; net.close(); say("متوقف مؤقتًا", "paused"); }
         else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
-        else if (cmd == 3) { error = "تم إلغاء التحميل"; break; }
+        else if (cmd == 3) { error = "تم إلغاء التحميل"; discard = true; break; }
         if (gPaused) { usleep(200 * 1000); continue; }
         if (net.q < 0 && !net.open(url, done, size)) {
-            if (++fails >= 10) error = "انقطع التنزيل أو السيرفر لا يدعم Range";
-            else sleep(2);
+            if (fails == 0) {
+                char m[96];
+                snprintf(m, sizeof(m), "net fail 0x%08X http %d at %llu MB", (unsigned)net.err, net.http, done >> 20);
+                stage(m);
+            }
+            if (++fails >= 60) error = "انقطع التنزيل — أرسل نفس الرابط ليكمل";
+            else sleep(3);
             continue;
         }
         size_t want = net.end - done < chunk ? (size_t)(net.end - done) : chunk;
@@ -1196,14 +1223,14 @@ static bool downloadFile(const std::string& url, unsigned long long size, const 
             if (n <= 0) break;
             got += (size_t)n;
         }
-        if (got && fwrite(buf.data(), 1, got, f) != got) { error = "فشل الكتابة — تأكد من المساحة"; break; }
+        if (got && fwrite(buf.data(), 1, got, f) != got) { error = "فشل الكتابة — تأكد من المساحة"; discard = true; break; }
         done += got;
         gDone = done;
         if (got < want) {          // انقطع الاتصال: نكمل من نفس المكان
             net.close();
             if (got) fails = 0;
-            else if (++fails >= 10) error = "انقطع التنزيل أو السيرفر لا يدعم Range";
-            else sleep(2);
+            else if (++fails >= 60) error = "انقطع التنزيل — أرسل نفس الرابط ليكمل";
+            else sleep(3);
             continue;
         }
         fails = 0;
@@ -1221,155 +1248,23 @@ static bool downloadFile(const std::string& url, unsigned long long size, const 
         }
     }
     net.close();
-    if (fclose(f) && !error) error = "فشل الكتابة — تأكد من المساحة";
+    if (fclose(f) && !error) { error = "فشل الكتابة — تأكد من المساحة"; discard = true; }
     gSpeed = 0;
     {   // متوسط السرعة في السجل
         long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - began).count();
         char m[64];
-        snprintf(m, sizeof(m), "avg %.2f MB/s", ms > 0 ? done * 1000.0 / ms / 1048576.0 : 0.0);
+        snprintf(m, sizeof(m), "avg %.2f MB/s", ms > 0 ? (done - have) * 1000.0 / ms / 1048576.0 : 0.0);
         stage(m);
     }
-    if (error) { remove(path.c_str()); say(error, "download stopped"); return false; }
-    return true;
-}
-
-// ===== تنزيل باتصالين: كل خيط يأخذ جزء 32MB ويكتبه في مكانه من الملف =====
-struct Par {
-    std::string url;
-    unsigned long long size = 0;
-    FILE* f = nullptr;
-    std::mutex fileLock;
-    std::atomic<unsigned long long> next{0}, done{0};
-    std::atomic<bool> abort{false};
-    std::atomic<int> alive{0};
-    std::atomic<unsigned long long> diskUs{0};   // وقت الكتابة على القرص
-    std::atomic<const char*> error{nullptr};
-    void fail(const char* e) { error = e; abort = true; }
-};
-struct ParWorker { Par* p; int tmpl; };
-
-static void parRun(Par& p, int tmpl) {
-    const unsigned long long seg = 32ull << 20;
-    const size_t chunk = 1 << 20;
-    std::vector<unsigned char> buf(chunk);
-    DlStream net;
-    net.tmpl = tmpl;
-    int fails = 0;
-    while (!p.abort) {
-        unsigned long long off = p.next.fetch_add(1) * seg;
-        if (off >= p.size) break;
-        unsigned long long stop = p.size - off < seg ? p.size : off + seg;
-        while (off < stop && !p.abort) {
-            if (gPaused) { net.close(); usleep(200 * 1000); continue; }
-            if (net.q < 0 && !net.open(p.url, off, stop)) {
-                if (++fails >= 10) p.fail("انقطع التنزيل");
-                else sleep(2);
-                continue;
-            }
-            size_t want = stop - off < chunk ? (size_t)(stop - off) : chunk;
-            size_t got = 0;
-            while (got < want) {
-                int n = hRead(net.q, buf.data() + got, (uint32_t)(want - got));
-                if (n <= 0) break;
-                got += (size_t)n;
-            }
-            if (got) {
-                std::lock_guard<std::mutex> l(p.fileLock);
-                auto w0 = std::chrono::steady_clock::now();
-                if (fseeko(p.f, (off_t)off, SEEK_SET) || fwrite(buf.data(), 1, got, p.f) != got) {
-                    p.fail("فشل الكتابة — تأكد من المساحة");
-                    break;
-                }
-                p.diskUs += std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - w0).count();
-            }
-            off += got;
-            p.done += got;
-            if (got < want) {
-                net.close();
-                if (got) fails = 0;
-                else if (++fails >= 10) p.fail("انقطع التنزيل");
-                else sleep(2);
-            } else fails = 0;
-        }
-        net.close();
+    if (error) {
+        if (discard) { remove(temp.c_str()); remove(info.c_str()); }
+        say(error, "download stopped");
+        return false;
     }
-}
-
-static void* parThread(void* arg) {
-    ParWorker* w = static_cast<ParWorker*>(arg);
-    try { parRun(*w->p, w->tmpl); }
-    catch (...) { w->p->fail("نفدت الذاكرة"); }
-    w->p->alive--;
-    return nullptr;
-}
-
-static bool downloadFile2(const std::string& url, unsigned long long size, const std::string& path) {
-    {   // السيرفر الذي لا يدعم Range ننزل منه باتصال واحد
-        DlStream probe;
-        bool ranged = size > (64ull << 20) && probe.open(url, 1, size);
-        probe.close();
-        if (!ranged) return downloadFile(url, size, path);
-    }
-    Par p;
-    p.url = url; p.size = size;
-    p.f = fopen(path.c_str(), "wb");
-    if (!p.f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
-    gTotal = size;
-    ParWorker w[4];
-    pthread_t t[4];
-    int started = 0;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 1024 * 1024);
-    for (int i = 0; i < 4; i++) {
-        w[i] = {&p, createTemplateRaw()};
-        p.alive++;
-        if (w[i].tmpl >= 0 && !pthread_create(&t[started], &attr, parThread, &w[i])) started++;
-        else p.alive--;
-    }
-    pthread_attr_destroy(&attr);
-    if (!started) p.fail("تعذر بدء التحميل");
-    stage(started == 4 ? "4 connections" : "less than 4");
-    unsigned long long mark = 0;
-    auto since = std::chrono::steady_clock::now();
-    const auto began = since;
-    while (p.alive > 0) {
-        usleep(200 * 1000);
-        int cmd = gCmd.exchange(0);
-        if (cmd == 1) { gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused"); }
-        else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
-        else if (cmd == 3) p.fail("تم إلغاء التحميل");
-        unsigned long long done = p.done;
-        gDone = done;
-        auto now = std::chrono::steady_clock::now();
-        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
-        if (ms >= 2000 && !gPaused) {
-            gSpeed = (done - mark) * 1000 / ms;
-            mark = done; since = now;
-            char m[160];
-            snprintf(m, sizeof(m), "التنزيل %d%% — %.2f / %.2f GB — %.2f MB/s",
-                     (int)(done * 100 / size), done / 1073741824.0, size / 1073741824.0, gSpeed / 1048576.0);
-            std::lock_guard<std::mutex> l(jobLock);
-            status = m;
-        }
-    }
-    for (int i = 0; i < started; i++) pthread_join(t[i], nullptr);
-    if (pDelTemplate) for (int i = 0; i < 4; i++) if (w[i].tmpl >= 0) pDelTemplate(w[i].tmpl);
-    gDone = (unsigned long long)p.done;
-    gSpeed = 0;
-    const char* error = p.error;
-    if (fclose(p.f) && !error) error = "فشل الكتابة — تأكد من المساحة";
-    if (!error && p.done != size) error = "التحميل ناقص";
-    long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - began).count();
-    char m[64];
-    snprintf(m, sizeof(m), "avg %.2f MB/s", ms > 0 ? p.done * 1000.0 / ms / 1048576.0 : 0.0);
-    stage(m);
-    snprintf(m, sizeof(m), "disk %llu%% of time", ms > 0 ? (unsigned long long)p.diskUs / 10 / (unsigned long long)ms : 0ULL);
-    stage(m);
-    if (error) { remove(path.c_str()); say(error, "download stopped"); return false; }
+    remove(path.c_str());
+    if (rename(temp.c_str(), path.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return false; }
+    remove(info.c_str());
     return true;
 }
 
@@ -1431,7 +1326,7 @@ static void install(const std::string& url) {
     mkdir("/data/pkg", 0777);
     const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
     stage("download start");
-    if (!downloadFile2(safe, size, part)) return;
+    if (!downloadFile(safe, size, part)) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
     if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
