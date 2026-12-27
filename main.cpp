@@ -839,8 +839,8 @@ struct OrbisBgftDownloadParam {
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
 struct BgftProgress {
-    uint16_t bits; int16_t errorResult;
-    uint32_t length, transferred, lengthTotal, transferredTotal;
+    uint32_t bits; int32_t errorResult;
+    uint64_t length, transferred, lengthTotal, transferredTotal;
     uint32_t numIndex, numTotal, restSec, restSecTotal;
     int32_t preparingPercent, localCopyPercent;
     char spare[64];
@@ -934,7 +934,7 @@ static int makeHttpTemplate() {
         hLib = lib;
     }
     if (hTemplate < 0) hTemplate = createTemplateRaw();
-    return createTemplateRaw();
+    return hTemplate;
 }
 
 static bool httpInit() {
@@ -1494,8 +1494,9 @@ static void install(const std::string& url) {
     p.packageSize = (unsigned long)size;
     int task = -1;
     stage("register task");
-    ret = regDebug ? regDebug(&p, &task) : -1;
-    if (ret && regUrl) { task = -1; ret = regUrl(&p, &task); }
+    ret = -1;
+    if (regDebug) { stage("register: debug"); ret = regDebug(&p, &task); }
+    if (ret && regUrl) { task = -1; stage("register: url"); ret = regUrl(&p, &task); }
     if (ret) { failJob("فشل تسجيل التحميل", "register", ret); return; }
     stage("start task");
     if ((ret = start(task))) { failJob("فشل بدء التحميل", "start", ret); return; }
@@ -1524,7 +1525,7 @@ static void install(const std::string& url) {
         memset(&g, 0, sizeof(g));
         if ((ret = progress(task, &g))) { failJob("تعذر قراءة التقدم", "progress", ret); return; }
         if (g.errorResult) { failJob("خطأ من النظام", "BGFT", g.errorResult & 0xFFFF); return; }
-        unsigned long long done = std::max(g.transferred, g.transferredTotal);
+        unsigned long long done = std::max(g.transferred, g.transferredTotal);   // 64-bit
         unsigned long long len = g.lengthTotal ? g.lengthTotal : g.length;
         gSpeed = done > last && last ? (done - last) / 5 : 0;
         gDone = done; gTotal = len;
@@ -1559,6 +1560,27 @@ static bool directPkgLink(const std::string& u) {
     return true;
 }
 
+static void* installThread(void* arg) {
+    std::unique_ptr<std::string> url(static_cast<std::string*>(arg));
+    try { install(*url); }
+    catch (...) { say("نفدت الذاكرة أو حدث خطأ داخلي", "FAILED: internal error"); }
+    busy = false;
+    return nullptr;
+}
+
+static bool startInstall(const std::string& url) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_t t;
+    std::string* arg = new std::string(url);
+    int ret = pthread_create(&t, &attr, installThread, arg);
+    pthread_attr_destroy(&attr);
+    if (ret) { delete arg; return false; }
+    pthread_detach(t);
+    return true;
+}
+
 static void handle(int c) {
     timeval tv = {5, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1577,6 +1599,12 @@ static void handle(int c) {
         req.append(buf, n);
     }
     size_t h = req.find("\r\n\r\n");
+    if (req.find(" /m.json") < 8 || req.find(" /pkg") < 8) {
+        if (FILE* f = fopen("/data/xkps_log.txt", "a")) {
+            fprintf(f, "request: %s\n", req.substr(0, req.find('\r')).c_str());
+            fclose(f);
+        }
+    }
     if (req.compare(0, 11, "POST /link ") == 0 && h != std::string::npos) {
         std::string url = req.substr(h + 4);
         if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0)
@@ -1586,12 +1614,8 @@ static void handle(int c) {
         else {
             if (busy.exchange(true)) answer(c, "text/plain", "يوجد تحميل شغال الآن");
             else {
-                std::thread([url] {
-                    try { install(url); }
-                    catch (...) { say("نفدت الذاكرة أو حدث خطأ داخلي", "FAILED: internal error"); }
-                    busy = false;
-                }).detach();
-                answer(c, "text/plain", "وصل الرابط إلى PS4");
+                if (startInstall(url)) answer(c, "text/plain", "وصل الرابط إلى PS4");
+                else { busy = false; answer(c, "text/plain", "تعذر بدء التحميل"); }
             }
         }
     } else if (req.compare(0, 10, "POST /cmd ") == 0 && h != std::string::npos) {
@@ -2188,6 +2212,7 @@ static std::vector<std::string> history() {
 
 int main(int, char**) {
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGSYS, SIG_IGN);   // بدون GoldHEN لا ينهار التطبيق عند syscall
     if (SDL_Init(SDL_INIT_VIDEO) != 0) { notify("SDL_Init failed"); sleep(10); return 1; }
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
     SDL_Renderer* r = win ? SDL_CreateSoftwareRenderer(SDL_GetWindowSurface(win)) : nullptr;
@@ -2198,11 +2223,14 @@ int main(int, char**) {
     sceSystemServiceHideSplashScreen();
 
     std::thread(serve).detach();
-    jailbreak();
+    stage("1 jailbreak");
+    if (!jailbreak()) notify("GoldHEN not active");
+    stage("2 pages");
     SDL_Texture* pages[4] = {
         loadPage(r, kPage0, sizeof(kPage0) / sizeof(*kPage0)), loadPage(r, kPage1, sizeof(kPage1) / sizeof(*kPage1)),
         loadPage(r, kPage2, sizeof(kPage2) / sizeof(*kPage2)), loadPage(r, kPage3, sizeof(kPage3) / sizeof(*kPage3))};
     int tab = 0, iconSeen = 0;
+    stage("3 font");
     loadFont(r);
     SDL_Texture* iconTex = nullptr;
     std::string name, shown;
@@ -2210,7 +2238,9 @@ int main(int, char**) {
     symbol(loadModule("libSceRtc.sprx"), "sceRtcGetCurrentClockLocalTime", clockNow);
     uint32_t oldButtons = 0;
     std::vector<std::string> games = history();
+    stage("4 music");
     xkmedia::musicStart();
+    stage("5 ready");
     const std::string link = "http://" + localIp() + ":" + std::to_string(PORT) + "/";
     const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(link.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
     const int s = 253 / (qr.getSize() + 4), size = qr.getSize() * s;
