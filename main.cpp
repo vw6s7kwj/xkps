@@ -1243,6 +1243,7 @@ struct Par {
     std::atomic<unsigned long long> next{0}, done{0};
     std::atomic<bool> abort{false};
     std::atomic<int> alive{0};
+    std::atomic<unsigned long long> diskUs{0};   // وقت الكتابة على القرص
     std::atomic<const char*> error{nullptr};
     void fail(const char* e) { error = e; abort = true; }
 };
@@ -1275,10 +1276,13 @@ static void parRun(Par& p, int tmpl) {
             }
             if (got) {
                 std::lock_guard<std::mutex> l(p.fileLock);
+                auto w0 = std::chrono::steady_clock::now();
                 if (fseeko(p.f, (off_t)off, SEEK_SET) || fwrite(buf.data(), 1, got, p.f) != got) {
                     p.fail("فشل الكتابة — تأكد من المساحة");
                     break;
                 }
+                p.diskUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - w0).count();
             }
             off += got;
             p.done += got;
@@ -1313,13 +1317,13 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
     p.f = fopen(path.c_str(), "wb");
     if (!p.f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
     gTotal = size;
-    ParWorker w[3];
-    pthread_t t[3];
+    ParWorker w[4];
+    pthread_t t[4];
     int started = 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 1024 * 1024);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         w[i] = {&p, createTemplateRaw()};
         p.alive++;
         if (w[i].tmpl >= 0 && !pthread_create(&t[started], &attr, parThread, &w[i])) started++;
@@ -1327,7 +1331,7 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
     }
     pthread_attr_destroy(&attr);
     if (!started) p.fail("تعذر بدء التحميل");
-    stage(started == 3 ? "3 connections" : "less than 3");
+    stage(started == 4 ? "4 connections" : "less than 4");
     unsigned long long mark = 0;
     auto since = std::chrono::steady_clock::now();
     const auto began = since;
@@ -1352,7 +1356,7 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
         }
     }
     for (int i = 0; i < started; i++) pthread_join(t[i], nullptr);
-    if (pDelTemplate) for (int i = 0; i < 3; i++) if (w[i].tmpl >= 0) pDelTemplate(w[i].tmpl);
+    if (pDelTemplate) for (int i = 0; i < 4; i++) if (w[i].tmpl >= 0) pDelTemplate(w[i].tmpl);
     gDone = (unsigned long long)p.done;
     gSpeed = 0;
     const char* error = p.error;
@@ -1362,6 +1366,8 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
         std::chrono::steady_clock::now() - began).count();
     char m[64];
     snprintf(m, sizeof(m), "avg %.2f MB/s", ms > 0 ? p.done * 1000.0 / ms / 1048576.0 : 0.0);
+    stage(m);
+    snprintf(m, sizeof(m), "disk %llu%% of time", ms > 0 ? (unsigned long long)p.diskUs / 10 / (unsigned long long)ms : 0ULL);
     stage(m);
     if (error) { remove(path.c_str()); say(error, "download stopped"); return false; }
     return true;
