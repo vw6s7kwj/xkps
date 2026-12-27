@@ -1049,8 +1049,8 @@ static std::string request(const std::string& url, int method, long long* size,
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
 static const unsigned long long XK_CHUNK = 2ull << 20;    // 2MB لكل قطعة
-static const int XK_CONNS = 8;                            // 8 اتصالات متوازية
-static const unsigned long long XK_WINDOW = 24;           // نافذة القراءة المسبقة (48MB)
+static const int XK_CONNS = 3;                            // 3 اتصالات (أخف على الذاكرة)
+static const unsigned long long XK_WINDOW = 6;            // نافذة القراءة المسبقة (~14MB)
 
 struct PkgStream {
     std::string url;
@@ -1075,7 +1075,10 @@ struct PkgStream {
         int n = XK_CONNS;
         if (count() < (unsigned long long)n) n = (int)count();
         if (n < 1) n = 1;
-        for (int i = 0; i < n; i++) workers.emplace_back([this] { work(); });
+        for (int i = 0; i < n; i++) workers.emplace_back([this] {
+            try { work(); }
+            catch (...) { failed = true; stop = true; cv.notify_all(); }
+        });
     }
 
     void stopAll() {
@@ -1285,8 +1288,9 @@ static const char* PAGE = R"XK(<!doctype html><html lang="ar" dir="rtl"><meta ch
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>XKPS</title>
 <style>body{font-family:sans-serif;background:#070b24;color:#eef6ff;padding:24px;max-width:480px;margin:auto}
 input,button{font:inherit;width:100%;box-sizing:border-box;padding:14px;border:0;border-radius:12px;margin-top:12px}button{background:#47e5ff}</style>
-<h1>XKPS</h1><p>المرحلة 2: التحميل</p><p id="s"></p><input id="u" dir="ltr" placeholder="رابط PKG مباشر (.pkg) - ألعاب فقط"><p style="font-size:13px;opacity:.75">يُقبل فقط رابط PKG مباشر (.pkg) — ألعاب فقط</p><button id="b">إرسال إلى PS4</button><p id="m"></p>
+<h1>XKPS</h1><p>المرحلة 2: التحميل</p><p id="s"></p><input id="u" dir="ltr" placeholder="رابط PKG مباشر (.pkg) - ألعاب فقط"><p style="font-size:13px;opacity:.75">يُقبل فقط رابط PKG مباشر (.pkg) — ألعاب فقط</p><button id="b">إرسال إلى PS4</button><p id="m"></p><button onclick="cmd('pause')">إيقاف مؤقت</button><button onclick="cmd('resume')">تشغيل</button><button onclick="cmd('cancel')">إلغاء</button>
 <script>b.onclick=async()=>{try{const r=await fetch('/link',{method:'POST',body:u.value.trim()});m.textContent=await r.text()}catch(e){m.textContent='تعذر الاتصال بالـ PS4'}}
+const cmd=async c=>{try{m.textContent=await(await fetch('/cmd',{method:'POST',body:c})).text()}catch(e){m.textContent='تعذر الاتصال بالـ PS4'}}
 setInterval(async()=>{try{s.textContent=await(await fetch('/status')).text()}catch(e){s.textContent='التطبيق مغلق أو الشبكة مقطوعة'}},2000)</script></html>)XK";
 
 static void answer(int c, const char* type, const std::string& body) {
@@ -1304,6 +1308,13 @@ static void answer(int c, const char* type, const std::string& body) {
 static std::mutex jobLock;
 static std::string jobUrl, manifest, status = "جاهز";
 static std::atomic<bool> busy(false);
+static std::atomic<int> gCmd(0);          // 1 إيقاف مؤقت، 2 استئناف، 3 إلغاء
+static std::atomic<bool> gPaused(false);
+// آخر سطر في الملف يبين أين حدث الانهيار
+static void stage(const char* s) {
+    notify(s);
+    if (FILE* f = fopen("/data/xkps_log.txt", "a")) { fprintf(f, "%s\n", s); fclose(f); }
+}
 static void say(const std::string& web, const std::string& tv) {
     { std::lock_guard<std::mutex> l(jobLock); status = web; }
     notify(tv.c_str());
@@ -1352,7 +1363,8 @@ static void readMeta(const std::string& url, const unsigned char* h) {
 static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
 
 static void install(const std::string& url) {
-    gDone = 0; gTotal = 0; gSpeed = 0;
+    gDone = 0; gTotal = 0; gSpeed = 0; gCmd = 0; gPaused = false;
+    stage("--- new link");
     say("جارٍ فحص الرابط", "checking link");
     static unsigned char h[4096];
     std::string res = "http init failed";
@@ -1381,6 +1393,7 @@ static void install(const std::string& url) {
     for (int i = 0; i < 8; i++) size = size << 8 | h[0x430 + i];
     if (!size) { say("تعذر تحديد الحجم", "FAILED: unknown size"); return; }
     if (size > 100ULL << 30) { say("الملف أكبر من 100GB — مرفوض", "REFUSED: over 100GB"); return; }
+    stage("read meta");
     readMeta(url, h);
     {
         std::string cat;
@@ -1400,14 +1413,15 @@ static void install(const std::string& url) {
         if (c == '"' || c == '\\' || (unsigned char)c <= 32) { say("الرابط يحتوي رموزًا غير صالحة", "FAILED: bad link"); return; }
         safe += c;
     }
-    // هل السيرفر يدعم Range؟ التحميل المتوازي يحتاجه
+    // روابط http ينزلها النظام مباشرة؛ الوسيط المحلي لروابط https فقط
     bool ranged = false;
     {
         static unsigned char probe[1];
         long long pl = -1; size_t pg = 0; std::string pe;
         int pc = httpRequestEx(url, -1, 0, probe, 1, 1, &pl, &pg, nullptr, &pe);
-        ranged = (pc == 206 && pg == 1);
+        ranged = (pc == 206 && pg == 1) && safe.compare(0, 8, "https://") == 0;
     }
+    stage("start stream");
     PkgStreamStop streamGuard;
     if (ranged) {
         gStreamOn = true;
@@ -1421,7 +1435,9 @@ static void install(const std::string& url) {
             "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + pieceUrl + "\",\"fileOffset\":0,\"fileSize\":" + n +
             ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
+    stage("jailbreak");
     if (!jailbreak()) { say("فعّل GoldHEN", "FAILED: jailbreak"); return; }
+    stage("load modules");
     int util = loadInternal(0x80000014, "libSceAppInstUtil");
     int bgft = loadInternal(0x8000002A, "libSceBgft");
     int users = loadModule("libSceUserService.sprx");
@@ -1442,8 +1458,17 @@ static void install(const std::string& url) {
         !symbol(users, "sceUserServiceInitialize", userInit) || !symbol(users, "sceUserServiceGetForegroundUser", getUser)) {
         say("خدمات التثبيت غير متاحة", "FAILED: system functions"); return;
     }
+    int (*pauseTask)(int) = nullptr;
+    int (*resumeTask)(int) = nullptr;
+    int (*stopTask)(int) = nullptr;
+    int (*removeTask)(int) = nullptr;
+    if (!symbol(bgft, "sceBgftServiceDownloadPauseTask", pauseTask)) symbol(bgft, "sceBgftServiceIntDownloadPauseTask", pauseTask);
+    if (!symbol(bgft, "sceBgftServiceDownloadResumeTask", resumeTask)) symbol(bgft, "sceBgftServiceIntDownloadResumeTask", resumeTask);
+    if (!symbol(bgft, "sceBgftServiceDownloadStopTask", stopTask)) symbol(bgft, "sceBgftServiceIntDownloadStopTask", stopTask);
+    if (!symbol(bgft, "sceBgftServiceIntDownloadUnregisterTask", removeTask)) symbol(bgft, "sceBgftServiceDownloadUnregisterTask", removeTask);
     static bool ready = false;
     int ret = 0;
+    stage("init services");
     if (!ready) {
         static OrbisBgftInitParams init;
         init.heapSize = 1024 * 1024;
@@ -1468,15 +1493,33 @@ static void install(const std::string& url) {
     p.packageType = "PS4GD";
     p.packageSize = (unsigned long)size;
     int task = -1;
+    stage("register task");
     ret = regDebug ? regDebug(&p, &task) : -1;
     if (ret && regUrl) { task = -1; ret = regUrl(&p, &task); }
     if (ret) { failJob("فشل تسجيل التحميل", "register", ret); return; }
+    stage("start task");
     if ((ret = start(task))) { failJob("فشل بدء التحميل", "start", ret); return; }
     say("بدأ التحميل بخدمة النظام", "download started - see PS4 Notifications");
     unsigned long long last = 0;
     int idle = 0, step = 0;
     for (; progress;) {
-        sleep(5);
+        for (int tick = 0; tick < 10; tick++) {
+            usleep(500 * 1000);
+            int cmd = gCmd.exchange(0);
+            if (cmd == 1 && pauseTask && !pauseTask(task)) {
+                gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused");
+            } else if (cmd == 2 && resumeTask && !resumeTask(task)) {
+                gPaused = false; say("تم الاستئناف", "resumed");
+            } else if (cmd == 3) {
+                if (stopTask && !stopTask(task)) {
+                    if (removeTask) removeTask(task);
+                    gDone = 0; gTotal = 0; gSpeed = 0; gPaused = false;
+                    say("تم إلغاء التحميل", "cancelled"); return;
+                }
+                say("تعذر الإلغاء — ألغه من إشعارات PS4", "cancel failed");
+            } else if (cmd) say("الأمر غير متاح على هذا الجهاز", "command failed");
+        }
+        if (gPaused) continue;
         BgftProgress g;
         memset(&g, 0, sizeof(g));
         if ((ret = progress(task, &g))) { failJob("تعذر قراءة التقدم", "progress", ret); return; }
@@ -1488,7 +1531,11 @@ static void install(const std::string& url) {
         int pct = len ? (int)(done * 100 / len) : 0;
         {
             std::lock_guard<std::mutex> l(jobLock);
-            status = "التحميل " + std::to_string(pct) + "% — " + std::to_string(done >> 20) + " MB";
+            char s[200];
+            unsigned long long eta = gSpeed && len > done ? (len - done) / gSpeed : 0;
+            snprintf(s, sizeof(s), "التحميل %d%% — %.2f / %.2f GB — %.2f MB/s — المتبقي %lluh %02llum",
+                     pct, done / 1073741824.0, len / 1073741824.0, gSpeed / 1048576.0, eta / 3600, eta / 60 % 60);
+            status = s;
         }
         if (len && done >= len) { gSpeed = 0; if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); } say("اكتمل التحميل — تابع التثبيت من الإشعارات", "download complete"); return; }
         if (pct >= step + 10) { step = pct / 10 * 10; notify(("download " + std::to_string(step) + "%").c_str()); }
@@ -1539,9 +1586,20 @@ static void handle(int c) {
         else {
             if (busy.exchange(true)) answer(c, "text/plain", "يوجد تحميل شغال الآن");
             else {
-                std::thread([url] { install(url); busy = false; }).detach();
+                std::thread([url] {
+                    try { install(url); }
+                    catch (...) { say("نفدت الذاكرة أو حدث خطأ داخلي", "FAILED: internal error"); }
+                    busy = false;
+                }).detach();
                 answer(c, "text/plain", "وصل الرابط إلى PS4");
             }
+        }
+    } else if (req.compare(0, 10, "POST /cmd ") == 0 && h != std::string::npos) {
+        std::string cmd = req.substr(h + 4);
+        if (!busy) answer(c, "text/plain", "لا يوجد تحميل");
+        else {
+            gCmd = cmd == "pause" ? 1 : cmd == "resume" ? 2 : cmd == "cancel" ? 3 : 0;
+            answer(c, "text/plain", "وصل الأمر");
         }
     } else if (req.compare(0, 9, "GET /pkg ") == 0 || req.compare(0, 10, "HEAD /pkg ") == 0) {
         servePkg(c, req, req[0] == 'H');
@@ -2165,6 +2223,8 @@ int main(int, char**) {
         oldButtons = buttons;
         if (pressed & (0x800 | 0x20)) { tab = (tab + 1) % 4; games = history(); }   // R1 أو يمين
         if (pressed & (0x400 | 0x80)) { tab = (tab + 3) % 4; games = history(); }   // L1 أو يسار
+        if (busy && (pressed & 0x8000)) gCmd = gPaused ? 2 : 1;   // مربع: إيقاف/تشغيل
+        if (busy && (pressed & 0x1000)) gCmd = 3;                 // مثلث: إلغاء
         unsigned long long done = gDone, total = gTotal, speed = gSpeed;
         if (gIconVer != iconSeen) {
             std::lock_guard<std::mutex> l(jobLock);
@@ -2200,6 +2260,7 @@ int main(int, char**) {
                 snprintf(line, sizeof(line), "%.2f / %.2f GB", done / 1073741824.0, total / 1073741824.0); text(r, 510, 505, line, 32);
                 unsigned long long eta = speed && total > done ? (total - done) / speed : 0;
                 snprintf(line, sizeof(line), "%lluh %02llum", eta / 3600, eta / 60 % 60); text(r, 910, 505, line, 32);
+                snprintf(line, sizeof(line), "%.2f MB/s", speed / 1048576.0); text(r, 510, 550, line, 32);
             } else if (tab == 1) {
                 for (size_t i = 0; i < games.size() && i < 9; i++) text(r, 110, 340 + (int)i * 60, games[games.size() - 1 - i], 40);
             } else if (tab == 3) {
