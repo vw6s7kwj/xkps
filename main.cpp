@@ -8653,7 +8653,7 @@ static const char* const kBackground[] = {""};
 
 static SDL_Texture* tex = nullptr;
 static std::vector<uint32_t> pix;
-static std::atomic<bool> videoMode(false);
+static std::atomic<bool> videoMode(true);
 static std::atomic<int> phase(0);      // 0 لم تبدأ، 1 قيد البناء، 2 جاهزة
 static int outW = 0, outH = 0;
 static int srcW = 1280, srcH = 720;    // دقة صورة الخلفية داخل الذاكرة (أقل استهلاكاً للرام)
@@ -8788,19 +8788,6 @@ static bool videoNow() { return videoMode.load(); }
 static void toggleVideo() { videoMode = !videoMode.load(); }
 }   // namespace xkbg
 
-static void animBg(SDL_Renderer* r, unsigned f) {
-    for (int y = 0; y < 1080; y += 12)
-        box(r, 0, y, 1920, 12, 7 + y / 60, 11 + y / 90, 36 + y / 20);
-    for (int i = 0; i < 90; i++)
-        box(r, (i * 397 + f * (1 + i % 3)) % 1920, (i * 211) % 800, 4, 4, 170, 190, 255);
-    for (int x = 0; x < 1920; x += 16) {
-        int h = 150 + (int)(60 * sinf(x / 170.0f + f / 25.0f));
-        box(r, x, 1080 - h, 16, h, 27, 42, 122);
-        h = 80 + (int)(40 * sinf(x / 110.0f - f / 18.0f));
-        box(r, x, 1080 - h, 16, h, 15, 111, 154);
-    }
-}
-
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -8874,7 +8861,6 @@ int main(int, char**) {
         box(r, 0, 0, 1920, 1080, 0, 0, 0);
         bool painted = false;
         if (xkbg::videoNow()) painted = xkmedia::videoDraw(r, now);
-        if (!painted) animBg(r, frame);
 
         int task = gTask;
         int state = gState;
@@ -8898,9 +8884,6 @@ int main(int, char**) {
             if (!ok) notify("pause not available");
         } else if (state == 2 && (pressed & 0x1000)) {     // مثلث: إكمال التحميل في وضع السكون
             if (switchToRestMode()) notify("switching to sleep mode download");
-        } else if (pressed & 0x800) {                      // R1: تبديل الخلفية (2K / فيديو)
-            xkbg::toggleVideo();
-            notify(xkbg::videoNow() ? "background: video" : "background: 2K");
         } else if (state == 2 && (pressed & 0x2000)) {     // دائرة: إلغاء
             apiCancel();
             notify("cancelled");
@@ -8918,48 +8901,28 @@ int main(int, char**) {
             if (!ic.empty()) icon = pngTexture(r, ic, 340);
         }
 
-        {   // لوحة التحميل ظاهرة دائمًا
-            std::string name = getName();
-            static const char* labels[] = {"READY", "CHECKING", "DOWNLOADING", "REGISTERING",
-                                           "INSTALLING", "DONE", "FAILED", "UPLOADING"};
-            int si = stage;
-            if (si < 0 || si > 7) si = 0;
-            unsigned long long done = gProgDone, total = gProgTotal;
-            double pct = state == 3 ? 100 : total ? done * 100.0 / (double)total : 0;
-            if (pct > 100) pct = 100;
-            shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
-            if (pct - shown < 0.5) shown = pct;
-            text(r, 1100, 480, 5, name.substr(0, 32));
-            // أيقونة وتحتها شريط رفيع مثل PS4
-            SDL_Rect ir = {1100, 540, 340, 340};
-            box(r, ir.x, ir.y, ir.w, ir.h, 25, 40, 70);
-            if (icon) SDL_RenderCopy(r, icon, nullptr, &ir);
-            box(r, 1100, 900, 340, 26, 255, 255, 255);
-            box(r, 1103, 903, 334, 20, 20, 30, 60);
-            int fill = (int)(328 * shown / 100);
-            box(r, 1106, 906, fill, 14, 0, 220, 90);
-            if (state == 1 || state == 2)   // لمعة متحركة
-                box(r, 1106 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
-            text(r, 1490, 560, 5, state == 2 && paused ? "PAUSED" : labels[si]);
-            if (state == 2) {
-                text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL     TRIANGLE: SLEEP MODE");
-                if (!paused && now - lastMove > 15000)
-                    text(r, 1490, 890, 3, "NO DATA " + std::to_string((now - lastMove) / 1000) + " S");
+        {   // إشعار تشخيص المشكلة (بدل لوحة التحميل)
+            static Uint32 lastWarn = 0;
+            static int lastState = 0;
+            bool stalled = state == 2 && !paused && now - lastMove > 20000;
+            if ((stalled && now - lastWarn > 60000) || (state == 4 && lastState != 4)) {
+                lastWarn = now;
+                int mode = gMode;
+                std::string why = getError();
+                if (why.empty())
+                    why = mode == 2 ? "link goes through app (relay), no data from server"
+                        : mode == 1 ? "system download (BGFT) not receiving data"
+                        : "no data";
+                char m[400];
+                snprintf(m, sizeof(m), "%s | mode %d stage %d | %llu/%llu MB | %.150s %.80s",
+                         state == 4 ? "FAILED" : "STUCK", mode, stage,
+                         (unsigned long long)gProgDone / 1048576ULL,
+                         (unsigned long long)gProgTotal / 1048576ULL,
+                         why.c_str(), getErrorDetail().c_str());
+                notify(m);
             }
-            text(r, 1490, 630, 16, std::to_string((int)shown) + "%");
-            if (gRestMode.load() && state == 2) text(r, 1490, 720, 4, "SLEEP MODE DOWNLOAD");
-            if (state == 0 || state == 2) {
-                char line[64];
-                snprintf(line, sizeof(line), "%.1f MB/S", gSpeedBps.load() / 1048576.0);
-                text(r, 1490, 780, 5, line);
-                snprintf(line, sizeof(line), "%llu / %llu MB", done / 1048576ULL, total / 1048576ULL);
-                text(r, 1490, 840, 4, line);
-            }
+            lastState = state;
         }
-        // قناة تلجرام تحت الباركود
-        const int ty = qy + size + 4 * s + 16;
-        telegramLogo(r, 1100, ty);
-        text(r, 1176, ty + 14, 4, "@PlayStationps4as");
         if (online) {
             const int o = qx - 4 * s - 10, p = qy - 4 * s - 10, w = size + 8 * s + 20, L = 46;
             for (int i = 0; i < 2; i++)
