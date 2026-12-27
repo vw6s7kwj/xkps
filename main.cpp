@@ -818,9 +818,9 @@ static std::string request(const std::string& url, int method, long long* size,
 
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
-static const unsigned long long XK_CHUNK = 2ull << 20;    // 2MB لكل قطعة
-static const int XK_CONNS = 3;                            // 3 اتصالات (أخف على الذاكرة)
-static const unsigned long long XK_WINDOW = 6;            // نافذة القراءة المسبقة (~14MB)
+static const unsigned long long XK_CHUNK = 4ull << 20;    // 4MB لكل قطعة
+static const int XK_CONNS = 4;                            // 4 اتصالات متوازية
+static const unsigned long long XK_WINDOW = 4;            // نافذة القراءة المسبقة (~20MB)
 
 struct PkgStream {
     std::string url;
@@ -837,10 +837,10 @@ struct PkgStream {
 
     unsigned long long count() const { return total ? (total + XK_CHUNK - 1) / XK_CHUNK : 0; }
 
-    void start(const std::string& u, unsigned long long size) {
+    void start(const std::string& u, unsigned long long size, unsigned long long first = 0) {
         url = u; total = size;
         stop = false; failed = false;
-        nextFetch = 0; readChunk = 0;
+        nextFetch = first; readChunk = first;
         { std::lock_guard<std::mutex> l(mtx); ready.clear(); inflight.clear(); }
         int n = XK_CONNS;
         if (count() < (unsigned long long)n) n = (int)count();
@@ -1268,6 +1268,85 @@ static bool downloadFile(const std::string& url, unsigned long long size, const 
     return true;
 }
 
+// تحميل متوازٍ إلى الملف: عدة اتصالات تجلب، والكتابة بالترتيب (الاستئناف يبقى يعمل)
+static bool downloadParallel(const std::string& url, unsigned long long size, const std::string& path) {
+    const std::string temp = path + ".resume", info = temp + ".info";
+    const std::string key = std::to_string(size) + " " + url;
+    bool same = false;
+    if (FILE* i = fopen(info.c_str(), "rb")) {
+        std::string old(key.size() + 1, 0);
+        old.resize(fread(&old[0], 1, old.size(), i));
+        same = old == key;
+        fclose(i);
+    }
+    FILE* f = fopen(temp.c_str(), same ? "ab" : "wb");
+    if (!f) return downloadFile(url, size, path);
+    unsigned long long done = 0;
+    if (same && !fseeko(f, 0, SEEK_END)) {
+        off_t at = ftello(f);
+        if (at > 0 && (unsigned long long)at <= size) done = (unsigned long long)at;
+        else if (at != 0) { fclose(f); f = fopen(temp.c_str(), "wb"); if (!f) return false; }
+    }
+    if (FILE* i = fopen(info.c_str(), "wb")) { fwrite(key.data(), 1, key.size(), i); fclose(i); }
+    gTotal = size; gDone = done;
+    static PkgStream ps;
+    bool running = false, cancel = false, writeError = false;
+    int fails = 0;
+    unsigned long long mark = done;
+    auto since = std::chrono::steady_clock::now();
+    while (done < size && fails < 3) {
+        int cmd = gCmd.exchange(0);
+        if (cmd == 1) { gPaused = true; gSpeed = 0; if (running) { ps.stopAll(); running = false; } say("متوقف مؤقتًا", "paused"); }
+        else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
+        else if (cmd == 3) { cancel = true; break; }
+        if (gPaused) { usleep(200 * 1000); continue; }
+        if (!running) { ps.start(url, size, done / XK_CHUNK); running = true; }
+        unsigned long long idx = done / XK_CHUNK;
+        std::shared_ptr<std::vector<unsigned char>> buf;
+        {
+            std::unique_lock<std::mutex> l(ps.mtx);
+            ps.cv.wait_for(l, std::chrono::milliseconds(200), [&] { return ps.ready.count(idx) || ps.failed.load(); });
+            auto it = ps.ready.find(idx);
+            if (it != ps.ready.end()) { buf = it->second; ps.ready.erase(it); }
+        }
+        if (!buf) {
+            if (ps.failed) { ps.stopAll(); running = false; fails++; stage("retry"); sleep(3); }
+            continue;
+        }
+        size_t from = (size_t)(done - idx * XK_CHUNK);
+        size_t n = buf->size() - from;
+        if (fwrite(buf->data() + from, 1, n, f) != n) { writeError = true; break; }
+        done += n; gDone = done; fails = 0;
+        ps.readChunk.store(idx + 1);
+        ps.cv.notify_all();
+        auto now = std::chrono::steady_clock::now();
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
+        if (ms >= 2000) {
+            gSpeed = (done - mark) * 1000 / ms;
+            mark = done; since = now;
+            char t[160];
+            snprintf(t, sizeof(t), "التنزيل %d%% — %.2f / %.2f GB — %.2f MB/s",
+                     (int)(done * 100 / size), done / 1073741824.0, size / 1073741824.0, gSpeed / 1048576.0);
+            std::lock_guard<std::mutex> l(jobLock);
+            status = t;
+        }
+    }
+    if (running) ps.stopAll();
+    if (fclose(f)) writeError = true;
+    gSpeed = 0;
+    if (cancel || writeError) {
+        remove(temp.c_str()); remove(info.c_str());
+        say(cancel ? "تم إلغاء التحميل" : "فشل الكتابة — تأكد من المساحة", "download stopped");
+        return false;
+    }
+    // السيرفر يرفض التوازي: نكمل باتصال واحد من نفس المكان
+    if (done < size) { stage("fallback single"); return downloadFile(url, size, path); }
+    remove(path.c_str());
+    if (rename(temp.c_str(), path.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return false; }
+    remove(info.c_str());
+    return true;
+}
+
 static void install(const std::string& url) {
     gDone = 0; gTotal = 0; gSpeed = 0; gCmd = 0; gPaused = false;
     stage("--- new link");
@@ -1326,7 +1405,7 @@ static void install(const std::string& url) {
     mkdir("/data/pkg", 0777);
     const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
     stage("download start");
-    if (!downloadFile(safe, size, part)) return;
+    if (!downloadParallel(safe, size, part)) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
     if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
