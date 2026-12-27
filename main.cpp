@@ -1313,13 +1313,13 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
     p.f = fopen(path.c_str(), "wb");
     if (!p.f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
     gTotal = size;
-    ParWorker w[2];
-    pthread_t t[2];
+    ParWorker w[3];
+    pthread_t t[3];
     int started = 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 1024 * 1024);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         w[i] = {&p, createTemplateRaw()};
         p.alive++;
         if (w[i].tmpl >= 0 && !pthread_create(&t[started], &attr, parThread, &w[i])) started++;
@@ -1327,7 +1327,7 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
     }
     pthread_attr_destroy(&attr);
     if (!started) p.fail("تعذر بدء التحميل");
-    stage(started == 2 ? "2 connections" : "1 worker");
+    stage(started == 3 ? "3 connections" : "less than 3");
     unsigned long long mark = 0;
     auto since = std::chrono::steady_clock::now();
     const auto began = since;
@@ -1352,7 +1352,7 @@ static bool downloadFile2(const std::string& url, unsigned long long size, const
         }
     }
     for (int i = 0; i < started; i++) pthread_join(t[i], nullptr);
-    if (pDelTemplate) for (int i = 0; i < 2; i++) if (w[i].tmpl >= 0) pDelTemplate(w[i].tmpl);
+    if (pDelTemplate) for (int i = 0; i < 3; i++) if (w[i].tmpl >= 0) pDelTemplate(w[i].tmpl);
     gDone = (unsigned long long)p.done;
     gSpeed = 0;
     const char* error = p.error;
