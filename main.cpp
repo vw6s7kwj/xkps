@@ -1791,6 +1791,7 @@ static std::string downloadFile(const std::string& url, long long size, const st
         std::string failAr, failDetail;
 
         auto work = [&]() {
+          try {
             int tmpl = makeHttpTemplate();
             if (tmpl < 0) {
                 std::lock_guard<std::mutex> lk(errLock);
@@ -1907,6 +1908,16 @@ static std::string downloadFile(const std::string& url, long long size, const st
             close(wfd);
             if (pDelTemplate) pDelTemplate(tmpl);
             alive--;
+          } catch (...) {
+            // نفاد ذاكرة أو أي استثناء داخل خيط تحميل: ما نتركه يقتل التطبيق (CE-34878-0)
+            {
+                std::lock_guard<std::mutex> lk(errLock);
+                if (failAr.empty()) { failAr = "حدث خطأ داخلي أثناء التحميل — أعد المحاولة"; failDetail = "worker: exception"; }
+            }
+            alive--;
+            stop = true;
+            gDlStop = true;
+          }
         };
 
         std::vector<std::thread> threads;
@@ -1985,9 +1996,13 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     if (size <= 0) size = ((long long)be32(h + 0x430) << 32) | be32(h + 0x434);
     if (size <= 0) return dlFailAr("تعذر تحديد حجم الملف", "install: unknown size");
     gProgTotal = (unsigned long long)size;
+    logFailRecord("trace", (std::string("install begin size=") + std::to_string(size) +
+                            " relay=" + (isRelayUrl(url) ? "1" : "0")).c_str());
     std::string name = pkgTitle(url, h);
     if (!name.empty()) setName(name);
-    loadIcon(url, h);
+    // من رابط الهاتف: جلب الأيقونة يعني قراءة حتى ٢ ميجا عبر جسر الهاتف قبل بدء
+    // التحميل، وهذا كان يوقف البداية عند 0%. نتخطاه — الاسم يكفي.
+    if (!isRelayUrl(url)) loadIcon(url, h);
     int type = (h[0x74] << 24) | (h[0x75] << 16) | (h[0x76] << 8) | h[0x77];
     if (type != 0x1A) return dlFailAr("نوع الملف غير مدعوم — التطبيقات والألعاب (GD) فقط", "install: only apps and games (GD) for now");
     static char contentId[37], title[37];
@@ -2039,10 +2054,18 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
     int (*reg)(OrbisBgftDownloadParamEx*, int*) = nullptr;
     int (*start)(int) = nullptr;
+    // بعض نسخ النظام ما تصدّر sceBgftServiceDownloadRegisterTask بالاسم —
+    // لذلك نجرّب كل الأسماء المعروفة قبل ما نستسلم (0xFFFFFFFF = المؤشر فاضي)
     int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
-    symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
+    if (!symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl)) {
+        if (!symbol(bgft, "sceBgftServiceIntDownloadRegisterTask", regUrl)) {
+            if (!symbol(bgft, "sceBgftServiceDebugDownloadRegisterTask", regUrl))
+                symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterTask", regUrl);
+        }
+    }
     int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
-    symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug);
+    if (!symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug))
+        symbol(bgft, "sceBgftServiceDebugDownloadRegisterPkg", regDebug);
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) ||
@@ -2153,13 +2176,26 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
         }
     }
     if (ret && (unsigned)ret != 0x80990088u) {
-        notify(hexError("url register", ret).c_str());
+        // 0xFFFFFFFF = الدالة غير موجودة بهذا النظام، يعني ما فيه مسار تنزيل بالنظام
+        // أصلاً. هذي مو عطلة، فما نطلع إشعار خطأ — نكمل مباشرة على التحميل المحلي.
+        bool hasUrlReg = regUrl || regDebug;
+        if (hasUrlReg) notify(hexError("url register", ret).c_str());
+        logFailRecord("trace", hasUrlReg ? "url register failed - local fallback"
+                                         : "url register unavailable - local download");
         static std::string file;
         file = std::string("/user/data/xkps_") + contentId + ".pkg";
         gMode = 3;
         gStage = 2;
+        if (relayLink) {
+            // التحميل المحلي يحتاج مكان الملف كامل على الجهاز
+            long long freeB = freeDiskBytes("/user/data");
+            if (freeB > 0 && freeB < size + (256LL << 20))
+                return dlFailAr("المساحة الحرة في الجهاز أقل من حجم اللعبة — فرّغ مساحة ثم أعد المحاولة",
+                                "relay: not enough free space");
+        }
         std::string got = downloadFile(url, size, file, rangeOk);
         if (got != "OK") return got;
+        logFailRecord("trace", "download finished, registering local file");
         params.contentUrl = file.c_str();
         task = -1;
         ret = reg(&ex, &task);
@@ -2187,6 +2223,7 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
         snprintf(m, sizeof(m), "فشل بدء التثبيت في النظام (0x%08X)", (unsigned)ret);
         return dlFailAr(m, hexError("start", ret));
     }
+    logFailRecord("trace", "bgft task started");
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", gProgress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", gProgress);
     auto pick = [bgft](const char* a, const char* b, int (*&fn)(int)) {
@@ -2487,6 +2524,9 @@ static void checker() {
         }
 
         LinkCheck info;
+        // حماية من الانهيار: أي استثناء (نفاد ذاكرة مثلاً) يتحول لرسالة خطأ
+        // بدل ما يقتل التطبيق ويعطي CE-34878-0
+        try {
         bool ok = checkLink(url, info);
         if (ok) {
             url = info.url;
@@ -2557,6 +2597,25 @@ static void checker() {
                                            ? info.error
                                            : (info.error + " | " + info.detail));
             notify("link check failed");
+            gState = 4;
+            gStage = 6;
+            saveState();
+        }
+        } catch (const std::exception& e) {
+            setError("حدث خطأ داخلي أثناء المعالجة — اضغط إعادة المحاولة");
+            setErrorDetail(std::string("exception: ") + e.what());
+            logFailRecord("exception", getErrorDetail());
+            notify("internal error - see log");
+            gTask = -1;
+            gState = 4;
+            gStage = 6;
+            saveState();
+        } catch (...) {
+            setError("حدث خطأ داخلي أثناء المعالجة — اضغط إعادة المحاولة");
+            setErrorDetail("exception: unknown");
+            logFailRecord("exception", getErrorDetail());
+            notify("internal error - see log");
+            gTask = -1;
             gState = 4;
             gStage = 6;
             saveState();
@@ -10594,7 +10653,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v26 fast");
+    notify("1 start v27 fast");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
