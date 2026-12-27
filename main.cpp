@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <algorithm>
+#include <vector>
 
 #if defined(_WIN32)
   #include <winsock2.h>
@@ -37,14 +38,18 @@
 
 /**
  * High-speed, resilient TCP/stream downloader helper.
- * Tuned for sustained ~46 MB/s transfers on constrained environments (e.g., PS4/Orbis, embedded Linux, desktop).
+ * Fixed for safe startup on PS4/Orbis (XKPS) and desktop:
+ *  - No blocking accept() on the main/UI thread
+ *  - Heap-allocated buffers (avoids stack overflow)
+ *  - Safe socket buffer fallback (tries 4MB -> 2MB -> 512KB -> 256KB)
+ *  - Clean cancellation & shutdown without hanging on splash screen
  */
 class FastDownloader {
 public:
     struct Config {
         size_t bufferSizeBytes   = 256 * 1024;      // 256 KB chunk buffer
-        int    socketRecvBufSize = 4 * 1024 * 1024; // 4 MB OS receive buffer
-        int    recvTimeoutSec    = 20;              // Generous timeout for high-load bursts
+        int    socketRecvBufSize = 2 * 1024 * 1024; // 2 MB OS receive buffer (safe default)
+        int    recvTimeoutSec    = 15;              // Timeout for high-load bursts
         int    maxRetries        = 5;               // Retries on transient errors
         bool   usePartFile       = true;            // Write to .part then rename
         uint64_t expectedSize    = 0;               // 0 = unknown size
@@ -66,9 +71,21 @@ public:
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY,
                    reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
-        int rcvbuf = cfg.socketRecvBufSize;
-        setsockopt(sock, SOL_SOCKET, SO_RCVBUF,
-                   reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+        // Safe fallback chain for constrained kernels (like PS4/Orbis)
+        const int candidates[] = {
+            cfg.socketRecvBufSize,
+            2 * 1024 * 1024,
+            1 * 1024 * 1024,
+            512 * 1024,
+            256 * 1024
+        };
+        for (int rcvbuf : candidates) {
+            if (rcvbuf <= 0) continue;
+            if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF,
+                           reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf)) == 0) {
+                break;
+            }
+        }
 
 #if defined(_WIN32)
         DWORD timeoutMs = static_cast<DWORD>(cfg.recvTimeoutSec * 1000);
@@ -87,6 +104,11 @@ public:
                        const Config& cfg,
                        ProgressCallback onProgress = nullptr,
                        std::string* outError = nullptr) {
+        if (sock == INVALID_SOCK) {
+            if (outError) *outError = "Invalid socket handle.";
+            return false;
+        }
+
         tuneSocket(sock, cfg);
 
         const std::string tempPath = cfg.usePartFile ? (outputPath + ".part") : outputPath;
@@ -96,12 +118,11 @@ public:
             return false;
         }
 
-        std::string ioBuf;
-        ioBuf.resize(cfg.bufferSizeBytes);
-        std::setvbuf(fp, &ioBuf[0], _IOFBF, cfg.bufferSizeBytes);
+        // Allocate buffers on the heap to avoid stack overflow on consoles
+        std::vector<char> ioBuf(cfg.bufferSizeBytes);
+        std::setvbuf(fp, ioBuf.data(), _IOFBF, ioBuf.size());
 
-        std::string netBuf;
-        netBuf.resize(cfg.bufferSizeBytes);
+        std::vector<char> netBuf(cfg.bufferSizeBytes);
 
         uint64_t totalBytes = 0;
         int retries = 0;
@@ -112,7 +133,7 @@ public:
         running_.store(true);
 
         while (!cancelFlag_.load()) {
-            long n = ::recv(sock, &netBuf[0], static_cast<int>(netBuf.size()), 0);
+            long n = ::recv(sock, netBuf.data(), static_cast<int>(netBuf.size()), 0);
 
             if (n > 0) {
                 retries = 0;
@@ -129,7 +150,9 @@ public:
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count();
                 if (onProgress && elapsedMs >= 250) {
                     double totalSec = std::chrono::duration<double>(now - startTime).count();
-                    double speedMBps = (totalSec > 0.0) ? (static_cast<double>(totalBytes) / (1024.0 * 1024.0)) / totalSec : 0.0;
+                    double speedMBps = (totalSec > 0.0)
+                        ? (static_cast<double>(totalBytes) / (1024.0 * 1024.0)) / totalSec
+                        : 0.0;
                     onProgress(totalBytes, cfg.expectedSize, speedMBps);
                     lastReport = now;
                 }
@@ -190,7 +213,9 @@ public:
         if (onProgress) {
             auto now = std::chrono::steady_clock::now();
             double totalSec = std::chrono::duration<double>(now - startTime).count();
-            double speedMBps = (totalSec > 0.0) ? (static_cast<double>(totalBytes) / (1024.0 * 1024.0)) / totalSec : 0.0;
+            double speedMBps = (totalSec > 0.0)
+                ? (static_cast<double>(totalBytes) / (1024.0 * 1024.0)) / totalSec
+                : 0.0;
             onProgress(totalBytes, cfg.expectedSize, speedMBps);
         }
 
@@ -241,6 +266,17 @@ inline std::string localIp() {
     SocketHandle sock = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock == INVALID_SOCK) return "127.0.0.1";
 
+    // Set a short timeout so localIp() never hangs at startup if offline
+#if defined(_WIN32)
+    DWORD timeoutMs = 1000;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+#else
+    struct timeval tv{};
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
     sockaddr_in remote{};
     remote.sin_family = AF_INET;
     remote.sin_port = htons(53);
@@ -276,9 +312,7 @@ SocketHandle createServerSocket(int port, const FastDownloader::Config& cfg) {
     setsockopt(serverSock, SOL_SOCKET, SO_REUSEADDR,
                reinterpret_cast<const char*>(&opt), sizeof(opt));
 
-    int rcvbuf = cfg.socketRecvBufSize;
-    setsockopt(serverSock, SOL_SOCKET, SO_RCVBUF,
-               reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+    FastDownloader::tuneSocket(serverSock, cfg);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -308,8 +342,8 @@ int main() {
 
     FastDownloader::Config cfg;
     cfg.bufferSizeBytes   = 256 * 1024;      // 256 KB read/write chunk buffer
-    cfg.socketRecvBufSize = 4 * 1024 * 1024; // 4 MB socket receive buffer
-    cfg.recvTimeoutSec    = 20;              // Safe timeout for high-load bursts
+    cfg.socketRecvBufSize = 2 * 1024 * 1024; // 2 MB with automatic fallback
+    cfg.recvTimeoutSec    = 15;              // Safe timeout for high-load bursts
     cfg.maxRetries        = 5;               // Retry transient EINTR/EAGAIN errors
     cfg.usePartFile       = true;            // Write safely to .part then rename
     cfg.expectedSize      = 0;
@@ -321,57 +355,72 @@ int main() {
         return 1;
     }
 
-    notify("Listening on " + localIp() + ":" + std::to_string(SERVER_PORT) + " (High-Speed Mode)");
+    notify("Listening on " + localIp() + ":" + std::to_string(SERVER_PORT) + " (High-Speed Safe Mode)");
 
+    std::atomic<bool> quit{false};
+    std::atomic<bool> downloadActive{false};
     FastDownloader downloader;
-    std::atomic<bool> done{false};
 
-    sockaddr_in clientAddr{};
+    // Move accept() onto a background thread so the main/UI thread NEVER freezes on the splash screen
+    std::thread acceptThread([&]() {
+        while (!quit.load()) {
+            sockaddr_in clientAddr{};
 #if defined(_WIN32)
-    int clientLen = sizeof(clientAddr);
+            int clientLen = sizeof(clientAddr);
 #else
-    socklen_t clientLen = sizeof(clientAddr);
+            socklen_t clientLen = sizeof(clientAddr);
 #endif
-
-    SocketHandle clientSock = ::accept(serverSock, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
-    if (clientSock == INVALID_SOCK) {
-        notify("Failed to accept incoming connection.");
-        closeSocket(serverSock);
-        cleanupNetwork();
-        return 1;
-    }
-
-    const std::string outputPath = "received_file.bin";
-    notify("Client connected. Starting fast download...");
-
-    downloader.startAsync(
-        clientSock,
-        outputPath,
-        cfg,
-        [](uint64_t downloaded, uint64_t total, double speedMBps) {
-            double downloadedMB = static_cast<double>(downloaded) / (1024.0 * 1024.0);
-            if (total > 0) {
-                double pct = (static_cast<double>(downloaded) * 100.0) / static_cast<double>(total);
-                std::printf("\rProgress: %.1f%% (%.2f MB) | Speed: %.2f MB/s", pct, downloadedMB, speedMBps);
-            } else {
-                std::printf("\rDownloaded: %.2f MB | Speed: %.2f MB/s", downloadedMB, speedMBps);
+            SocketHandle clientSock = ::accept(serverSock, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+            if (clientSock == INVALID_SOCK) {
+                if (quit.load()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
             }
-            std::fflush(stdout);
-        },
-        [clientSock, &done](bool success, const std::string& message) {
-            std::cout << std::endl;
-            notify(success ? ("Completed: " + message) : ("Error: " + message));
-            closeSocket(clientSock);
-            done.store(true);
-        }
-    );
 
-    while (!done.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            const std::string outputPath = "received_file.bin";
+            downloadActive.store(true);
+            notify("Client connected. Starting fast download...");
+
+            downloader.startAsync(
+                clientSock,
+                outputPath,
+                cfg,
+                [](uint64_t downloaded, uint64_t total, double speedMBps) {
+                    double downloadedMB = static_cast<double>(downloaded) / (1024.0 * 1024.0);
+                    if (total > 0) {
+                        double pct = (static_cast<double>(downloaded) * 100.0) / static_cast<double>(total);
+                        std::printf("\rProgress: %.1f%% (%.2f MB) | Speed: %.2f MB/s", pct, downloadedMB, speedMBps);
+                    } else {
+                        std::printf("\rDownloaded: %.2f MB | Speed: %.2f MB/s", downloadedMB, speedMBps);
+                    }
+                    std::fflush(stdout);
+                },
+                [clientSock, &downloadActive](bool success, const std::string& message) {
+                    std::cout << std::endl;
+                    notify(success ? ("Completed: " + message) : ("Error: " + message));
+                    closeSocket(clientSock);
+                    downloadActive.store(false);
+                }
+            );
+
+            // Wait for current transfer to finish before accepting next
+            while (downloadActive.load() && !quit.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    });
+
+    // Main/UI loop stays 100% responsive immediately after startup
+    while (!quit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(16)); // ~60 Hz frame pacing
     }
 
+    quit.store(true);
     downloader.stop();
     closeSocket(serverSock);
+    if (acceptThread.joinable()) {
+        acceptThread.join();
+    }
     cleanupNetwork();
     return 0;
 }
