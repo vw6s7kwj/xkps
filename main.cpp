@@ -1054,7 +1054,7 @@ static std::string request(const std::string& url, int method, long long* size,
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
 static const unsigned long long XK_CHUNK = 4ull << 20;    // 2MB لكل قطعة
-static const int XK_CONNS = 4;                            // 3 اتصالات (أخف على الذاكرة)
+static const int XK_CONNS = 2;                            // 3 اتصالات (أخف على الذاكرة)
 static const unsigned long long XK_WINDOW = 6;            // نافذة القراءة المسبقة (~14MB)
 
 struct PkgStream {
