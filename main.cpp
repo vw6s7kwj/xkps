@@ -45,6 +45,17 @@
 #include "qrcodegen.hpp"
 #include "ui.h"
 
+// ---------------------------------------------------------------------------
+// إصلاح خطأ الربط في OpenOrbis:
+//   ld.lld: undefined symbol: __cxa_thread_atexit_impl
+//   referenced by cxa_thread_atexit.cpp.o (libc++.a)
+// التوولتشين ما يوفّر هذا الرمز. تعريف محلي بسيط يكفي لربط التطبيق.
+// ---------------------------------------------------------------------------
+extern "C" int __cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_handle) {
+    (void)dtor; (void)obj; (void)dso_handle;
+    return 0; // نجح التسجيل (بلا تدمير لمتغيّرات thread_local عند نهاية الخيط)
+}
+
 struct OrbisBgftInitParams { void* heap; size_t heapSize; };
 struct OrbisBgftDownloadParam {
     int userId; int entitlementType;
