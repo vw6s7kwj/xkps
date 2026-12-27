@@ -542,6 +542,79 @@ static std::string fileNameFromUrl(const std::string& url) {
     return f;
 }
 
+// اسم العرض = اسم اللعبة فقط: نحذف اسم الموقع/المصدر وأكواد CUSA وامتداد الملف
+// وكل ما يفضح من أين جاء الملف (يُستخدم على شاشة PS4 وفي صفحة الهاتف).
+static std::string cleanGameName(const std::string& raw) {
+    std::string s = raw;
+    size_t slash = s.find_last_of("/\\");
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    size_t dot = s.rfind('.');
+    if (dot != std::string::npos && dot > 0 && s.size() - dot <= 6) s = s.substr(0, dot);
+    std::string noBr;
+    int depth = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '[' || c == '(' || c == '{') { depth++; continue; }
+        if (c == ']' || c == ')' || c == '}') { if (depth > 0) depth--; continue; }
+        if (depth == 0) noBr += c;
+    }
+    for (char& c : noBr)
+        if (c == '.' || c == '_' || c == '+' || c == '|' || c == '-' || c == ',' || c == ';') c = ' ';
+    static const char* kNoise[] = {"com", "net", "org", "www", "http", "https", "pkg", "fpkg",
+                                   "ps4", "ps5", "game", "games", "download", "dl", "full",
+                                   "repack", "dump", "update", "fixed", "multi", "eur", "usa",
+                                   "asia", "jpn", "eng", "pspkg"};
+    std::string out;
+    size_t i = 0;
+    while (i <= noBr.size()) {
+        while (i < noBr.size() && (noBr[i] == ' ' || noBr[i] == '\t')) i++;
+        size_t j = i;
+        while (j < noBr.size() && noBr[j] != ' ' && noBr[j] != '\t') j++;
+        if (j > i) {
+            std::string tok = noBr.substr(i, j - i);
+            std::string low = toLowerStr(tok);
+            bool drop = low.empty();
+            for (size_t k = 0; !drop && k < sizeof(kNoise) / sizeof(*kNoise); k++)
+                if (low == kNoise[k]) drop = true;
+            if (!drop && low.size() > 4 &&
+                (low.compare(0, 4, "cusa") == 0 || low.compare(0, 4, "ppsa") == 0 ||
+                 low.compare(0, 4, "pcse") == 0 || low.compare(0, 4, "pcsa") == 0))
+                drop = true;
+            if (!drop && (low.find("pspkg") != std::string::npos ||
+                          low.find("dlpsgame") != std::string::npos))
+                drop = true;
+            // مجموعات الإصدار/النسخ (DUPLEX, GAME, PSPKG...) — أحرف كبيرة بلا أرقام
+            if (!drop && tok.size() >= 4 && out.size() > 0) {
+                bool caps = true, romanOnly = true;
+                for (char c : tok) {
+                    if (!isalpha((unsigned char)c)) { caps = false; break; }
+                    if (!isupper((unsigned char)c)) { caps = false; break; }
+                    char up = (char)toupper((unsigned char)c);
+                    if (up != 'I' && up != 'V' && up != 'X' && up != 'L' && up != 'C' &&
+                        up != 'D' && up != 'M') romanOnly = false;
+                }
+                if (caps && !romanOnly) drop = true;
+            }
+            if (!drop) {
+                bool digits = true;
+                for (char c : tok) if (!isdigit((unsigned char)c)) { digits = false; break; }
+                // نُبقي أرقام الأجزاء (2، 3) ونحذف السنوات/الأحجام (2018، 1080)
+                if (digits && tok.size() >= 3 && !out.empty()) drop = true;
+            }
+            if (!drop) { if (!out.empty()) out += ' '; out += tok; }
+        }
+        if (j >= noBr.size()) break;
+        i = j;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (out.empty()) return "PKG";
+    if (out.size() > 42) {
+        size_t cut = out.rfind(' ', 42);
+        out = out.substr(0, cut == std::string::npos ? 42 : cut);
+    }
+    return out;
+}
+
 static std::string filenameFromDisposition(const std::string& d) {
     std::string low = toLowerStr(d);
     size_t p = low.find("filename*=");
@@ -1399,7 +1472,7 @@ static int streamRangeToFile(int& conn, int tmpl, const std::string& url,
         code = -2;
         if (err) *err = "status failed";
     } else if (code == 206 || (code == 200 && from == 0)) {
-        const size_t BUF = 512 * 1024;
+        const size_t BUF = 1024 * 1024;
         unsigned char* buf = (unsigned char*)malloc(BUF);
         if (!buf) {
             if (err) *err = "no memory";
@@ -1624,19 +1697,19 @@ static std::string downloadFile(const std::string& url, long long size, const st
         int workers = 2;
         if (relayLink) {
             workers = 2;
-        } else if (remain > 16LL * 1024 * 1024 * 1024) workers = 12;
-        else if (remain > 2LL * 1024 * 1024 * 1024) workers = 10;
-        else if (remain > 256LL * 1024 * 1024) workers = 8;
-        else if (remain > 32LL * 1024 * 1024) workers = 6;
-        else if (remain > 4LL * 1024 * 1024) workers = 4;
-        const int MAX_WORKERS = relayLink ? 2 : 16;
+        } else if (remain > 16LL * 1024 * 1024 * 1024) workers = 16;
+        else if (remain > 2LL * 1024 * 1024 * 1024) workers = 12;
+        else if (remain > 256LL * 1024 * 1024) workers = 10;
+        else if (remain > 32LL * 1024 * 1024) workers = 8;
+        else if (remain > 4LL * 1024 * 1024) workers = 6;
+        const int MAX_WORKERS = relayLink ? 2 : 24;
         if ((int)parts.size() < workers) workers = (int)parts.size();
         if (workers < 1) workers = 1;
         // كل طلب يغطي عدة مقاطع متتالية: اتصالات أقل بكثير = سرعة أعلى،
         // لكن نُبقي مقاطع كافية لكل خيط حتى لا تقل الاتصالات المتوازية
-        int spanChunks = relayLink ? 2 : (int)parts.size() / (workers * 3);
+        int spanChunks = relayLink ? 2 : (int)parts.size() / (workers * 2);
         if (spanChunks < 1) spanChunks = 1;
-        if (spanChunks > 32) spanChunks = 32;
+        if (spanChunks > 24) spanChunks = 24;
 
         std::mutex partsLock, errLock, sideLock;
         std::atomic<bool> stop(false);
@@ -1783,11 +1856,13 @@ static std::string downloadFile(const std::string& url, long long size, const st
             }
             if (empty && busy.load() <= 0) break;
             double perConn = threads.empty() ? 0.0 : spd / (double)threads.size();
-            if (!relayLink && !empty && perConn < 3.0 * 1024 * 1024 &&
-                (int)threads.size() < MAX_WORKERS) {
-                alive += 2;
-                threads.emplace_back(work);
-                threads.emplace_back(work);
+            if (!relayLink && !empty && perConn < 4.0 * 1024 * 1024) {
+                int room = MAX_WORKERS - (int)threads.size();
+                int add = room < 4 ? room : 4;      // نصعد الاتصالات أسرع إذا كل اتصال بطيء
+                for (int i = 0; i < add; i++) {
+                    alive += 1;
+                    threads.emplace_back(work);
+                }
             }
         }
         for (auto& t : threads) t.join();
@@ -1962,9 +2037,21 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     if (!relayLink && !rest && size > 0) {
         // التحميل المحلي يحتاج مساحة الملف + مساحة التثبيت. لو المساحة ضيقة نستخدم وضع النظام مباشرة
         long long freeB = freeDiskBytes("/user/data");
-        if (freeB > 0 && freeB < size * 2 + (2LL << 30)) {
-            rest = true;
-            notify("low disk space - using system download");
+        if (freeB > 0) {
+            // الوضع السريع (عدة اتصالات) يحتاج مساحة الملف + هامش بسيط، ولا يحتاج
+            // ضعف الحجم كما كان سابقاً — وهذا كان يرمي أي ملف كبير إلى تحميل النظام
+            // البطيء باتصال واحد (+99 ساعة). الترتيب الآن:
+            //   مساحة ≥ حجم الملف + 2GB  → وضع سريع (والتثبيت يحتاج تفريغ مساحة لاحقاً)
+            //   مساحة ≥ حجم×2 + 2GB      → وضع سريع ومعه مساحة التثبيت كاملة
+            //   أقل من ذلك              → وضع النظام (لا مجال لغيره)
+            long long needFast = size + (2LL << 30);
+            long long needRoom = size * 2 + (2LL << 30);
+            if (freeB < needFast) {
+                rest = true;
+                notify("low disk space - using system download");
+            } else if (freeB < needRoom) {
+                notify("fast mode - free space before install");
+            }
         }
     }
     gStage = 3;
@@ -2311,7 +2398,7 @@ static void checker() {
         gStage = 1;
         gState = 1;
         saveState();
-        std::string guess = fileNameFromUrl(url);
+        std::string guess = cleanGameName(fileNameFromUrl(url));
         setName(guess);
         size_t mark = url.find(":" + std::to_string(PORT) + "/f/");
         gRelayNow = mark == std::string::npos ? 0 : atoi(url.c_str() + url.find("/f/", mark) + 3);
@@ -2328,7 +2415,7 @@ static void checker() {
         if (ok) {
             url = info.url;
             setLink(url);
-            if (!info.fileName.empty()) setName(info.fileName);
+            if (!info.fileName.empty()) setName(cleanGameName(info.fileName));
             {
                 std::lock_guard<std::mutex> lk(taskLock);
                 gTaskUrl = url;
@@ -2384,7 +2471,7 @@ static void checker() {
             }
         } else {
             if (gCancelGen != myGen) { gDone++; continue; }
-            if (!info.fileName.empty()) setName(info.fileName);
+            if (!info.fileName.empty()) setName(cleanGameName(info.fileName));
             setError(info.error);
             setErrorDetail(info.detail);
             logFailRecord("checkLink", info.detail.empty()
@@ -2618,7 +2705,7 @@ static std::pair<bool, std::string> enqueueLink(const std::string& raw) {
         setErrorDetail("");
     }
     saveState();
-    return {true, "تمت إضافة الرابط إلى قائمة التثبيت"};
+    return {true, "تمت الإضافة إلى قائمة الانتظار — يرجى الانتظار قليلاً لبدء التحميل · Added to the waiting list — please wait a moment to start downloading"};
 }
 
 static const char* stageKey(int si) {
@@ -2680,6 +2767,9 @@ static std::string statusJson() {
     out += ",\"speed\":" + std::to_string(spd);
     out += ",\"eta\":" + std::to_string(eta);
     out += ",\"paused\":" + std::string(pausedNow ? "true" : "false");
+    int qn = 0;
+    { std::lock_guard<std::mutex> lk(queueLock); qn = (int)queue.size(); }
+    out += ",\"queue\":" + std::to_string(qn);
     out += ",\"mode\":" + std::to_string((int)gMode);
     out += ",\"relay\":{\"active\":" + std::string(active ? "true" : "false") +
            ",\"id\":" + std::to_string(rid) +
@@ -3003,6 +3093,7 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
     <span id="stateTxt" class="small"></span>
   </div>
   <div id="taskName" class="taskname">لا توجد مهمة</div>
+  <div id="waitMsg" class="msg" style="display:none"></div>
   <div class="bar"><i id="bar"></i></div>
   <div style="display:flex;justify-content:space-between;align-items:flex-end">
     <span id="pct" class="pct">0%</span>
@@ -3089,6 +3180,11 @@ function render(s){
   st.textContent=s.stageAr||'جاهز';
   st.className='badge'+(s.stage===6?' fail':(s.paused?' warn':''));
   $('taskName').textContent=s.name||'لا توجد مهمة';
+  const wm=$('waitMsg');
+  if(Number(s.state)===0&&Number(s.queue||0)>0){
+    wm.innerHTML='⏳ تمت الإضافة إلى قائمة الانتظار — يرجى الانتظار قليلاً لبدء التحميل<br><span dir="ltr">Added to the waiting list — please wait a moment to start downloading</span>';
+    wm.style.display='block';
+  }else{wm.innerHTML='';wm.style.display='none'}
   const pct=Math.max(0,Math.min(100,Number(s.pct)||0));
   $('bar').style.width=pct+'%';
   $('pct').textContent=Math.round(pct)+'%';
@@ -8227,12 +8323,17 @@ static std::vector<size_t> frames;          // مكان كل فريم داخل �
 static std::vector<uint32_t> slotPix[SLOTS];
 static std::atomic<long> slotReady[SLOTS];
 static std::atomic<long long> nextJob(0), nextShow(0);
+// مفكّكات الفيديو تعمل فقط عندما تكون الخلفية فيديو. الخلفية 2K لا تفك أي فريم
+// (سابقاً كانت 3 خيوط تفك 720p باستمرار وتأكل المعالج وتُبطئ التحميل).
+static std::atomic<bool> videoOn(false);
+static void videoPower(bool on) { videoOn = on; }
 
 // خيوط تفك الفريمات مسبقاً حتى لا يتعطل الرسم
 static void videoWorker() {
     std::unique_ptr<Jpeg> holder(new Jpeg());
     Jpeg& j = *holder;
     for (;;) {
+        while (!videoOn.load()) usleep(50000);   // الخلفية 2K: لا فك فيديو = معالج كامل للتحميل
         long long seq = nextJob++;
         while (seq - nextShow >= SLOTS) usleep(5000);
         int slot = (int)(seq % SLOTS);
@@ -8336,38 +8437,53 @@ static inline int clamp255(float v) {
     return i < 0 ? 0 : (i > 255 ? 255 : i);
 }
 
-// نرسم الخلفية بدقة 2560×1440 ثم نُنزّلها لمقاس الشاشة (حِدّة أعلى ونويز أقل)
+// يبني بكسل ARGB من ثلاثة مكوّنات مقيّدة 0..255
+static inline uint32_t shade(float r, float g, float b) {
+    return 0xFF000000u | ((uint32_t)clamp255(r) << 16) |
+           ((uint32_t)clamp255(g) << 8) | (uint32_t)clamp255(b);
+}
+
+// نرسم الخلفية بدقة 2560×1440 (أعلى من دقة الشاشة) ثم نُنزّلها: خطوط حادّة بدون نويز.
+// (النويز القديم كان يبيّن الخلفية رديئة على التلفزيون، و sinf لكل بكسل كان يبطّئ البناء.)
 static void build2k(std::vector<uint32_t>& img) {
     const int SW = 2560, SH = 1440;
     img.resize((size_t)SW * SH);
+    static float sinTab[1024];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 1024; i++) sinTab[i] = sinf((float)i * 6.2831853f / 1024.0f);
+        ready = true;
+    }
+    const float invW = 1.0f / (float)SW, invH = 1.0f / (float)SH;
     for (int y = 0; y < SH; y++) {
-        float v = (float)y / (float)SH;
+        float v = (y + 0.5f) * invH;
+        float ay = v - 0.30f;
         for (int x = 0; x < SW; x++) {
-            float u = (float)x / (float)SW;
+            float u = (x + 0.5f) * invW;
             float ax = (u - 0.5f) * 1.77778f;
-            float ay = v - 0.34f;
-            float g2 = ax * ax + ay * ay;
-            float glow = 1.0f / (1.0f + g2 * 6.0f);
+            float glow = 1.0f / (1.0f + (ax * ax + ay * ay) * 5.0f);
             glow *= glow;
-            float bx = (u - 1.02f) * 1.77778f;
-            float by = v - 1.04f;
-            float a2 = bx * bx + by * by;
-            float amber = 1.0f / (1.0f + a2 * 7.5f);
+            float bx = (u - 1.05f) * 1.77778f, by = v - 1.05f;
+            float amber = 1.0f / (1.0f + (bx * bx + by * by) * 7.0f);
             amber *= amber;
-            float s = sinf((u * 1.25f - v * 0.9f) * 12.566f);
-            float streak = s > 0.9f ? (s - 0.9f) * 10.0f : 0.0f;
-            streak = streak * streak * 0.06f;
-            float dx = ax, dy = v - 0.5f;
-            float vig = 1.0f - 0.6f * std::min(1.0f, (dx * dx + dy * dy) * 0.9f);
-            float panel = u < 0.44f ? 0.72f : (u < 0.56f ? 0.72f + (u - 0.44f) * 2.33f : 1.0f);
-            float r = ((3.0f + 7.0f * (1.0f - v)) * vig + glow * 12.0f + amber * 52.0f + streak * 90.0f) * panel;
-            float g = ((10.0f + 26.0f * (1.0f - v)) * vig + glow * 86.0f + amber * 30.0f + streak * 120.0f) * panel;
-            float b = ((8.0f + 14.0f * (1.0f - v)) * vig + glow * 52.0f + amber * 8.0f + streak * 70.0f) * panel;
-            int dith = (int)((((unsigned)x * 2654435761u) ^ ((unsigned)y * 40503u)) & 7u) - 3;
-            img[(size_t)y * SW + x] = 0xFF000000u |
-                ((uint32_t)clamp255(r + dith) << 16) |
-                ((uint32_t)clamp255(g + dith) << 8) |
-                (uint32_t)clamp255(b + dith);
+            // شعاع قطري أنضف وأحدّ من جدول جيب (أسرع بكثير من sinf لكل بكسل)
+            float d = u * 0.82f + v * 0.58f;
+            float sw = sinTab[(int)(d * 2048.0f) & 1023];
+            float beam = sw > 0.0f ? sw : 0.0f;
+            beam = beam * beam;
+            beam = beam * beam;
+            beam = beam * beam;              // ^8: حافة معرّفة بلا نويز
+            float dy = v - 0.5f;
+            float vig = 1.0f - 0.55f * std::min(1.0f, (ax * ax + dy * dy) * 0.85f);
+            // لوح أيسر داكن خلف النص بحدّ ناعم
+            float panel = 0.76f + 0.24f * std::min(1.0f, std::max(0.0f, (u - 0.44f) * 2.5f));
+            float r = (4.0f + 9.0f * (1.0f - v)) * vig + glow * 14.0f + amber * 56.0f + beam * 78.0f;
+            float g = (12.0f + 30.0f * (1.0f - v)) * vig + glow * 92.0f + amber * 34.0f + beam * 108.0f;
+            float b = (10.0f + 16.0f * (1.0f - v)) * vig + glow * 56.0f + amber * 10.0f + beam * 48.0f;
+            r *= panel;
+            g *= panel;
+            b *= panel;
+            img[(size_t)y * SW + x] = shade(r, g, b);
         }
     }
 }
@@ -8447,7 +8563,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v23");
+    notify("1 start v24 fast");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -8506,10 +8622,12 @@ int main(int, char**) {
         while (SDL_PollEvent(&e)) {}
         Uint32 now = SDL_GetTicks();
         frame++;
-        box(r, 0, 0, 1920, 1080, 0, 0, 0);
+        bool videoBg = xkbg::videoNow();
+        xkmedia::videoPower(videoBg);        // لا فك فيديو عندما تكون الخلفية 2K
         bool painted = false;
-        if (xkbg::videoNow()) painted = xkmedia::videoDraw(r, now);
+        if (videoBg) painted = xkmedia::videoDraw(r, now);
         if (!painted) painted = xkbg::draw(r);
+        if (!painted) box(r, 0, 0, 1920, 1080, 0, 0, 0);
         if (!painted && covers.empty()) {
             for (int i = 0; i < 120; i++) {
                 int w = 5 + i % 9;
@@ -8578,6 +8696,13 @@ int main(int, char**) {
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
             if (pct - shown < 0.5) shown = pct;
+            if (state == 0) {
+                int qn = 0;
+                { std::lock_guard<std::mutex> lk(queueLock); qn = (int)queue.size(); }
+                if (qn > 0)
+                    text(r, 140, 430, 3,
+                         "ADDED TO THE WAITING LIST - PLEASE WAIT A MOMENT TO START DOWNLOADING");
+            }
             text(r, 140, 480, 5, name.substr(0, 32));
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
@@ -8590,6 +8715,10 @@ int main(int, char**) {
             if (state == 1 || state == 2)   // لمعة متحركة
                 box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
             text(r, 530, 560, 5, state == 2 && paused ? "PAUSED" : labels[si]);
+            if (state == 2)
+                text(r, 530, 600, 3,
+                     gMode == 3 ? "FAST MODE - MULTI CONNECTION"
+                                : (gMode == 1 ? "SYSTEM MODE (SLOW)" : "PHONE RELAY"));
             if (state == 2) {
                 text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL     TRIANGLE: SLEEP MODE");
                 if (!paused && now - lastMove > 15000)
