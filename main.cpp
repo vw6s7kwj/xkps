@@ -9,6 +9,12 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+#if defined(__has_include)
+#  if __has_include(<sys/statvfs.h>)
+#    include <sys/statvfs.h>
+#    define XKPS_HAVE_STATVFS 1
+#  endif
+#endif
 #include <netinet/in.h>
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -68,6 +74,9 @@ static std::atomic<int> gUser(-1);   // المستخدم المعروف منذ �
 static std::atomic<int> gTask(-1);
 static std::atomic<bool> gDlPause(false), gDlCancel(false);   // تحكم التحميل المحلي
 static std::atomic<bool> gDlStop(false);                        // إيقاف كل عمال التحميل عند خطأ قاتل
+static std::atomic<bool> gRestMode(false);                      // التحميل في وضع السكون (يتولاه نظام PS4 فيكمل بعد وضع الراحة)
+static std::atomic<bool> gRestSwitch(false);                    // طلب تحويل المهمة الحالية إلى وضع السكون
+static std::atomic<unsigned long long> gDlLastByte(0);            // آخر لحظة وصل فيها بايت (لكشف الانقطاع الكامل)
 static std::atomic<int> gState(0);   // 0 انتظار، 1 فحص، 2 تحميل، 3 اكتمل، 4 فشل
 static std::string gName;
 static std::mutex nameLock;
@@ -359,8 +368,8 @@ static int createTemplateRaw() {
     if (pSetHeaderMax) pSetHeaderMax(t, 64 * 1024);
     if (pSetAutoRedirect) pSetAutoRedirect(t, 1);   // اتباع 301/302
     if (pDisableOption) pDisableOption(t, 0x3D);    // شهادات PS4 القديمة
-    if (pSetRecvTimeout) pSetRecvTimeout(t, 60u * 1000u * 1000u);
-    if (pSetConnTimeout) pSetConnTimeout(t, 20u * 1000u * 1000u);
+    if (pSetRecvTimeout) pSetRecvTimeout(t, 35u * 1000u * 1000u);
+    if (pSetConnTimeout) pSetConnTimeout(t, 12u * 1000u * 1000u);
     return t;
 }
 
@@ -531,6 +540,79 @@ static std::string fileNameFromUrl(const std::string& url) {
     for (char& c : f) if ((unsigned char)c < 32 || c == '"' || c == '\\' || c == '/' || c == '?' || c == '*') c = '_';
     if (f.empty()) f = "game.pkg";
     return f;
+}
+
+// اسم العرض = اسم اللعبة فقط: نحذف اسم الموقع/المصدر وأكواد CUSA وامتداد الملف
+// وكل ما يفضح من أين جاء الملف (يُستخدم على شاشة PS4 وفي صفحة الهاتف).
+static std::string cleanGameName(const std::string& raw) {
+    std::string s = raw;
+    size_t slash = s.find_last_of("/\\");
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    size_t dot = s.rfind('.');
+    if (dot != std::string::npos && dot > 0 && s.size() - dot <= 6) s = s.substr(0, dot);
+    std::string noBr;
+    int depth = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '[' || c == '(' || c == '{') { depth++; continue; }
+        if (c == ']' || c == ')' || c == '}') { if (depth > 0) depth--; continue; }
+        if (depth == 0) noBr += c;
+    }
+    for (char& c : noBr)
+        if (c == '.' || c == '_' || c == '+' || c == '|' || c == '-' || c == ',' || c == ';') c = ' ';
+    static const char* kNoise[] = {"com", "net", "org", "www", "http", "https", "pkg", "fpkg",
+                                   "ps4", "ps5", "game", "games", "download", "dl", "full",
+                                   "repack", "dump", "update", "fixed", "multi", "eur", "usa",
+                                   "asia", "jpn", "eng", "pspkg"};
+    std::string out;
+    size_t i = 0;
+    while (i <= noBr.size()) {
+        while (i < noBr.size() && (noBr[i] == ' ' || noBr[i] == '\t')) i++;
+        size_t j = i;
+        while (j < noBr.size() && noBr[j] != ' ' && noBr[j] != '\t') j++;
+        if (j > i) {
+            std::string tok = noBr.substr(i, j - i);
+            std::string low = toLowerStr(tok);
+            bool drop = low.empty();
+            for (size_t k = 0; !drop && k < sizeof(kNoise) / sizeof(*kNoise); k++)
+                if (low == kNoise[k]) drop = true;
+            if (!drop && low.size() > 4 &&
+                (low.compare(0, 4, "cusa") == 0 || low.compare(0, 4, "ppsa") == 0 ||
+                 low.compare(0, 4, "pcse") == 0 || low.compare(0, 4, "pcsa") == 0))
+                drop = true;
+            if (!drop && (low.find("pspkg") != std::string::npos ||
+                          low.find("dlpsgame") != std::string::npos))
+                drop = true;
+            // مجموعات الإصدار/النسخ (DUPLEX, GAME, PSPKG...) — أحرف كبيرة بلا أرقام
+            if (!drop && tok.size() >= 4 && out.size() > 0) {
+                bool caps = true, romanOnly = true;
+                for (char c : tok) {
+                    if (!isalpha((unsigned char)c)) { caps = false; break; }
+                    if (!isupper((unsigned char)c)) { caps = false; break; }
+                    char up = (char)toupper((unsigned char)c);
+                    if (up != 'I' && up != 'V' && up != 'X' && up != 'L' && up != 'C' &&
+                        up != 'D' && up != 'M') romanOnly = false;
+                }
+                if (caps && !romanOnly) drop = true;
+            }
+            if (!drop) {
+                bool digits = true;
+                for (char c : tok) if (!isdigit((unsigned char)c)) { digits = false; break; }
+                // نُبقي أرقام الأجزاء (2، 3) ونحذف السنوات/الأحجام (2018، 1080)
+                if (digits && tok.size() >= 3 && !out.empty()) drop = true;
+            }
+            if (!drop) { if (!out.empty()) out += ' '; out += tok; }
+        }
+        if (j >= noBr.size()) break;
+        i = j;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (out.empty()) return "PKG";
+    if (out.size() > 42) {
+        size_t cut = out.rfind(' ', 42);
+        out = out.substr(0, cut == std::string::npos ? 42 : cut);
+    }
+    return out;
 }
 
 static std::string filenameFromDisposition(const std::string& d) {
@@ -1333,81 +1415,125 @@ static void cleanOldDownloads(const std::string& keep) {
 
 // يجلب النطاق [from..to] من الرابط ويكتبه في الملف مباشرة (اتصال واحد لكل جزء كبير)
 // يرجع 0 إذا اكتمل النطاق، أو -1 عند الانقطاع/الخطأ (مع عدد البايتات المكتوبة في wroteOut)
-static int httpRangeToFile(int tmpl, const std::string& url, long long from, long long to,
-                           int wfd, long long* wroteOut, int* codeOut, std::string* err) {
+// يسجّل انتهاء مقطع في ملف الاستكمال
+static void markChunkDone(const std::string& sidecar, std::mutex& lock, int idx) {
+    std::lock_guard<std::mutex> lk(lock);
+    FILE* sf = fopen(sidecar.c_str(), "ab");
+    if (sf) {
+        fprintf(sf, "%d\n", idx);
+        fclose(sf);
+    }
+}
+
+// يبث مقطعاً [from..to] على اتصال واحد يُعاد استخدامه (بدل فتح اتصال جديد لكل 4MB)
+static int streamRangeToFile(int& conn, int tmpl, const std::string& url,
+                             long long from, long long to, int wfd,
+                             long long chunk, long long totalSize,
+                             const std::string& sidecar, std::mutex& sideLock,
+                             long long* wroteOut, int* codeOut, std::string* err) {
     if (wroteOut) *wroteOut = 0;
     if (codeOut) *codeOut = 0;
     if (err) err->clear();
-    int c = hConn(tmpl, url.c_str(), 0);
-    if (c < 0) {
-        if (err) *err = "connect failed";
-        if (codeOut) *codeOut = (int)c;
+
+    int code = -1;
+    int q = -1;
+    for (int attempt = 0; attempt < 2 && q < 0; attempt++) {
+        if (conn < 0) {
+            conn = hConn(tmpl, url.c_str(), 0);
+            if (conn < 0) {
+                if (err) *err = "connect failed";
+                if (codeOut) *codeOut = conn;
+                return -1;
+            }
+        }
+        q = hReq(conn, 0, url.c_str(), 0);
+        if (q < 0 && conn >= 0) {   // الاتصال مات — نفتح واحداً جديداً
+            hDelConn(conn);
+            conn = -1;
+        }
+    }
+    if (q < 0) {
+        if (err) *err = "request failed";
+        if (codeOut) *codeOut = -1;
         return -1;
     }
-    int q = hReq(c, 0, url.c_str(), 0);
-    int code = -1;
+
     long long wrote = 0;
     bool doneAll = false;
-    if (q >= 0) {
-        std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(to);
-        hHeader(q, "Range", range.c_str(), 0);
-        hHeader(q, "Accept-Encoding", "identity", 0);
-        int ret = hSend(q, nullptr, 0);
-        if (ret < 0) {
-            if (err) *err = "send failed";
-            code = ret;
-        } else if (hStatus(q, &code) < 0) {
-            if (err) *err = "status failed";
-            code = -2;
-        } else if (code == 206 || (code == 200 && from == 0)) {
-            const size_t BUF = 256 * 1024;
-            unsigned char* buf = (unsigned char*)malloc(BUF);
-            if (!buf) {
-                if (err) *err = "no memory";
-            } else {
-                long long pos = from;
-                bool bad = false;
-                while (pos <= to && !gDlCancel && !gDlStop) {
-                    if (gDlPause) { usleep(150000); continue; }
-                    long long want = std::min<long long>((long long)BUF, to - pos + 1);
-                    int n = hRead(q, buf, (uint32_t)want);
-                    if (n <= 0) { if (err) *err = "read interrupted"; bad = true; break; }
-                    if (lseek(wfd, pos, SEEK_SET) < 0) {
-                        if (err) *err = "seek failed";
-                        bad = true;
-                        break;
-                    }
-                    long long w = 0;
-                    bool werr = false;
-                    while (w < n) {
-                        ssize_t k = write(wfd, buf + w, (size_t)(n - w));
-                        if (k <= 0) { werr = true; break; }
-                        w += k;
-                    }
-                    if (werr) { if (err) *err = "write failed"; bad = true; break; }
-                    pos += n;
-                    wrote += n;
-                    gProgDone += (unsigned long long)n;
-                }
-                free(buf);
-                doneAll = !bad && pos > to;
-                if (bad && err && err->empty()) *err = "interrupted";
-            }
+    std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(to);
+    hHeader(q, "Range", range.c_str(), 0);
+    hHeader(q, "Accept-Encoding", "identity", 0);
+    hHeader(q, "Connection", "keep-alive", 0);
+    int ret = hSend(q, nullptr, 0);
+    if (ret < 0) {
+        if (err) *err = "send failed";
+        code = ret;
+    } else if (hStatus(q, &code) < 0) {
+        code = -2;
+        if (err) *err = "status failed";
+    } else if (code == 206 || (code == 200 && from == 0)) {
+        const size_t BUF = 1024 * 1024;
+        unsigned char* buf = (unsigned char*)malloc(BUF);
+        if (!buf) {
+            if (err) *err = "no memory";
         } else {
-            if (err) *err = "server code " + std::to_string(code);
+            long long pos = from;
+            long long markIdx = from / chunk;
+            long long lastIdx = to / chunk;
+            bool bad = false;
+            if (lseek(wfd, pos, SEEK_SET) < 0) {
+                if (err) *err = "seek failed";
+                bad = true;
+            }
+            while (!bad && pos <= to && !gDlCancel && !gDlStop) {
+                if (gDlPause) { usleep(120000); continue; }
+                long long want = std::min<long long>((long long)BUF, to - pos + 1);
+                int n = (int)hRead(q, buf, (uint32_t)want);
+                if (n <= 0) {
+                    if (err) *err = "read interrupted";
+                    bad = true;
+                    break;
+                }
+                long long w = 0;
+                bool werr = false;
+                while (w < n) {
+                    ssize_t k = write(wfd, buf + w, (size_t)(n - w));
+                    if (k <= 0) { werr = true; break; }
+                    w += k;
+                }
+                if (werr) {
+                    if (err) *err = "write failed";
+                    bad = true;
+                    break;
+                }
+                pos += n;
+                wrote += n;
+                gProgDone += (unsigned long long)n;
+                gDlLastByte = nowMs();
+                while (markIdx <= lastIdx &&
+                       pos >= std::min<long long>(totalSize, (markIdx + 1) * chunk)) {
+                    markChunkDone(sidecar, sideLock, (int)markIdx);
+                    markIdx++;
+                }
+            }
+            free(buf);
+            doneAll = !bad && pos > to;
+            if (bad && err && err->empty()) *err = "interrupted";
         }
-        hDelReq(q);
     } else {
-        if (err) *err = "request failed";
-        code = q;
+        if (err) *err = "server code " + std::to_string(code);
     }
-    hDelConn(c);
+    hDelReq(q);
+    if (code < 100 || !doneAll) {   // لا نعيد استخدام اتصال لم يكتمل
+        hDelConn(conn);
+        conn = -1;
+    }
     if (wroteOut) *wroteOut = wrote;
     if (codeOut) *codeOut = code;
     return doneAll ? 0 : -1;
 }
 
-struct DlPart { long long start, end, pos; };
+struct DlPart { long long start, end, pos; int idx; };
 
 static std::string downloadSingle(const std::string& url, long long size, const std::string& path,
                                   long long have) {
@@ -1503,8 +1629,8 @@ static std::string downloadSingle(const std::string& url, long long size, const 
 static std::string downloadFile(const std::string& url, long long size, const std::string& path,
                                bool rangeOk) {
     cleanOldDownloads(path);
+    const long long CH = 4LL * 1024 * 1024;      // وحدة تتبّع الاستكمال
     std::string sidecar = path + ".done";
-    long long CH = size > 8LL * 1024 * 1024 ? 4LL * 1024 * 1024 : 2LL * 1024 * 1024;
     int totalChunks = (int)((size + CH - 1) / CH);
     std::vector<char> doneChunk((size_t)totalChunks, 0);
     long long doneBytes = 0;
@@ -1545,6 +1671,7 @@ static std::string downloadFile(const std::string& url, long long size, const st
     gPaused = false;
     gProgTotal = (unsigned long long)size;
     gProgDone = (unsigned long long)doneBytes;
+    gDlLastByte = nowMs();
     gStage = 2;
 
     if (!rangeOk) {
@@ -1562,56 +1689,87 @@ static std::string downloadFile(const std::string& url, long long size, const st
             if (doneChunk[i]) continue;
             long long s0 = (long long)i * CH;
             long long e0 = std::min<long long>(size, s0 + CH) - 1;
-            parts.push_back({s0, e0, s0});
+            parts.push_back({s0, e0, s0, i});
         }
-        int workers = 1;
+
+        bool relayLink = url.find("/f/") != std::string::npos;
         long long remain = size - doneBytes;
-        if (remain > 256LL * 1024 * 1024 && parts.size() >= 4) workers = 6;
-        else if (remain > 8LL * 1024 * 1024 && parts.size() >= 4) workers = 4;
-        else if (remain > 2LL * 1024 * 1024 && parts.size() >= 2) workers = 2;
+        int workers = 2;
+        if (relayLink) {
+            workers = 2;
+        } else if (remain > 16LL * 1024 * 1024 * 1024) workers = 16;
+        else if (remain > 2LL * 1024 * 1024 * 1024) workers = 12;
+        else if (remain > 256LL * 1024 * 1024) workers = 10;
+        else if (remain > 32LL * 1024 * 1024) workers = 8;
+        else if (remain > 4LL * 1024 * 1024) workers = 6;
+        const int MAX_WORKERS = relayLink ? 2 : 24;
+        if ((int)parts.size() < workers) workers = (int)parts.size();
+        if (workers < 1) workers = 1;
+        // كل طلب يغطي عدة مقاطع متتالية: اتصالات أقل بكثير = سرعة أعلى،
+        // لكن نُبقي مقاطع كافية لكل خيط حتى لا تقل الاتصالات المتوازية
+        int spanChunks = relayLink ? 2 : (int)parts.size() / (workers * 2);
+        if (spanChunks < 1) spanChunks = 1;
+        if (spanChunks > 24) spanChunks = 24;
+
         std::mutex partsLock, errLock, sideLock;
         std::atomic<bool> stop(false);
+        std::atomic<int> busy(0), alive(workers);
         std::string failAr, failDetail;
-        std::vector<std::thread> threads;
-        for (int i = 0; i < workers; i++) {
-            threads.emplace_back([&]() {
-                int tmpl = makeHttpTemplate();
-                if (tmpl < 0) {
-                    std::lock_guard<std::mutex> lk(errLock);
-                    if (failAr.empty()) { failAr = "تعذر تهيئة الاتصال بالشبكة"; failDetail = "download: template"; }
-                    stop = true;
-                    gDlStop = true;
-                    return;
-                }
-                int wfd = open(path.c_str(), O_WRONLY | O_CREAT, 0777);
-                if (wfd < 0) {
-                    std::lock_guard<std::mutex> lk(errLock);
-                    if (failAr.empty()) { failAr = "تعذر فتح ملف التحميل"; failDetail = "download: open file"; }
-                    stop = true;
-                    gDlStop = true;
-                    return;
-                }
-                while (!stop && !gDlCancel) {
-                    DlPart part;
-                    int idx = -1;
-                    {
-                        std::lock_guard<std::mutex> lk(partsLock);
-                        if (parts.empty()) break;
-                        part = parts.front();
+
+        auto work = [&]() {
+            int tmpl = makeHttpTemplate();
+            if (tmpl < 0) {
+                std::lock_guard<std::mutex> lk(errLock);
+                if (failAr.empty()) { failAr = "تعذر تهيئة الاتصال بالشبكة"; failDetail = "download: template"; }
+                stop = true;
+                gDlStop = true;
+                alive--;
+                return;
+            }
+            int wfd = open(path.c_str(), O_WRONLY | O_CREAT, 0777);
+            if (wfd < 0) {
+                std::lock_guard<std::mutex> lk(errLock);
+                if (failAr.empty()) { failAr = "تعذر فتح ملف التحميل"; failDetail = "download: open file"; }
+                stop = true;
+                gDlStop = true;
+                if (pDelTemplate) pDelTemplate(tmpl);
+                alive--;
+                return;
+            }
+            int conn = -1;
+            while (!stop && !gDlCancel) {
+                long long s0 = -1, e0 = -1;
+                int took = 0;
+                {
+                    std::lock_guard<std::mutex> lk(partsLock);
+                    if (parts.empty()) break;
+                    DlPart p = parts.front();
+                    parts.pop_front();
+                    s0 = p.pos;
+                    e0 = p.end;
+                    took = 1;
+                    while (!parts.empty() && took < spanChunks) {
+                        const DlPart& nx = parts.front();
+                        if (nx.start != e0 + 1) break;
+                        e0 = nx.end;
                         parts.pop_front();
-                        idx = (int)(part.start / CH);
+                        took++;
                     }
-                    int fails = 0;
-                    while (part.pos <= part.end && !stop && !gDlCancel) {
-                        if (gDlPause) { usleep(150000); continue; }
-                        long long wrote = 0;
-                        int hc = 0;
-                        std::string err;
-                        int rr = httpRangeToFile(tmpl, url, part.pos, part.end, wfd, &wrote, &hc, &err);
-                        if (wrote > 0) { part.pos += wrote; fails = 0; }
-                        if (rr == 0) break;
-                        if (gDlCancel || stop) break;
-                        if (hc == 401 || hc == 403 || hc == 404 || hc == 410) {
+                }
+                busy++;
+                int fails = 0, hard = 0;
+                while (s0 <= e0 && !stop && !gDlCancel) {
+                    if (gDlPause) { usleep(120000); continue; }
+                    long long wrote = 0;
+                    int hc = 0;
+                    std::string err;
+                    int rr = streamRangeToFile(conn, tmpl, url, s0, e0, wfd, CH, size,
+                                               sidecar, sideLock, &wrote, &hc, &err);
+                    if (wrote > 0) { s0 += wrote; fails = 0; }
+                    if (rr == 0) break;
+                    if (gDlCancel || stop) break;
+                    if (hc == 404 || hc == 410) {
+                        if (++hard >= 3) {
                             std::lock_guard<std::mutex> lk(errLock);
                             if (failAr.empty()) {
                                 failAr = httpErrorAr(hc);
@@ -1621,38 +1779,91 @@ static std::string downloadFile(const std::string& url, long long size, const st
                             gDlStop = true;
                             break;
                         }
-                        if (hc == 200 && part.pos != 0) {
+                    } else if (hc == 401 || hc == 403) {
+                        if (++fails >= 8) {
                             std::lock_guard<std::mutex> lk(errLock);
                             if (failAr.empty()) {
-                                failAr = "الخادم لا يدعم تجزئة التحميل — أعد المحاولة";
-                                failDetail = "download: range ignored";
+                                failAr = httpErrorAr(hc);
+                                failDetail = "download: server code " + std::to_string(hc);
                             }
                             stop = true;
                             gDlStop = true;
                             break;
                         }
-                        if (++fails >= 20) {
-                            std::lock_guard<std::mutex> lk(errLock);
-                            if (failAr.empty()) {
-                                failAr = "انقطع تحميل الملف بعد عدة محاولات — تحقق من الاتصال واضغط إعادة المحاولة";
-                                failDetail = err.empty() ? "download: repeated failures" : ("download: " + err);
-                            }
-                            stop = true;
-                            gDlStop = true;
-                            break;
+                    } else if (hc == 200 && s0 != 0) {
+                        std::lock_guard<std::mutex> lk(errLock);
+                        if (failAr.empty()) {
+                            failAr = "الخادم لا يدعم تجزئة التحميل — أعد المحاولة";
+                            failDetail = "download: range ignored";
                         }
-                        usleep(fails > 6 ? 2000000 : 600000);
+                        stop = true;
+                        gDlStop = true;
+                        break;
+                    } else if (err == "write failed") {
+                        std::lock_guard<std::mutex> lk(errLock);
+                        if (failAr.empty()) {
+                            failAr = "تعذر الكتابة على قرص PS4 — تأكد من توفر مساحة كافية";
+                            failDetail = "download: write failed";
+                        }
+                        stop = true;
+                        gDlStop = true;
+                        break;
+                    } else if (nowMs() - gDlLastByte.load() > 300000ull) {
+                        std::lock_guard<std::mutex> lk(errLock);
+                        if (failAr.empty()) {
+                            failAr = "تعذر الاتصال بالمصدر — تحقق من الشبكة ثم اضغط إعادة المحاولة";
+                            failDetail = "download: no data for 5 minutes";
+                        }
+                        stop = true;
+                        gDlStop = true;
+                        break;
+                    } else if (fails < 1000) {
+                        fails++;   // لا نتوقف: نعيد المحاولة بتباعد متزايد
                     }
-                    if (part.pos > part.end && idx >= 0) {
-                        // حفظ الجزء المكتمل لاستكماله بعد أي انقطاع أو إعادة تشغيل
-                        std::lock_guard<std::mutex> lk(sideLock);
-                        FILE* sf = fopen(sidecar.c_str(), "ab");
-                        if (sf) { fprintf(sf, "%d\n", idx); fclose(sf); }
-                    }
+                    int waitMs = fails <= 3 ? 250 : fails <= 12 ? 700 : 1500;
+                    usleep((useconds_t)waitMs * 1000);
                 }
-                close(wfd);
-                if (pDelTemplate) pDelTemplate(tmpl);
-            });
+                busy--;
+                if (s0 <= e0 && !stop && !gDlCancel) {   // أعِد المتبقي إلى الطابور
+                    std::lock_guard<std::mutex> lk(partsLock);
+                    parts.push_front({s0, e0, s0, (int)(s0 / CH)});
+                }
+            }
+            if (conn >= 0) hDelConn(conn);
+            close(wfd);
+            if (pDelTemplate) pDelTemplate(tmpl);
+            alive--;
+        };
+
+        std::vector<std::thread> threads;
+        for (int i = 0; i < workers; i++) threads.emplace_back(work);
+
+        // مراقب السرعة: يزيد الاتصالات تلقائياً إذا كانت السرعة ضعيفة
+        unsigned long long lastDone = gProgDone.load(), lastT = nowMs();
+        while (!stop && !gDlCancel) {
+            usleep(2000000);
+            unsigned long long cur = gProgDone.load();
+            unsigned long long t2 = nowMs();
+            double secs = (double)(t2 - lastT) / 1000.0;
+            double spd = secs > 0.05 ? (double)(cur - lastDone) / secs : 0.0;
+            lastDone = cur;
+            lastT = t2;
+            if (alive.load() <= 0) break;
+            bool empty;
+            {
+                std::lock_guard<std::mutex> lk(partsLock);
+                empty = parts.empty();
+            }
+            if (empty && busy.load() <= 0) break;
+            double perConn = threads.empty() ? 0.0 : spd / (double)threads.size();
+            if (!relayLink && !empty && perConn < 4.0 * 1024 * 1024) {
+                int room = MAX_WORKERS - (int)threads.size();
+                int add = room < 4 ? room : 4;      // نصعد الاتصالات أسرع إذا كل اتصال بطيء
+                for (int i = 0; i < add; i++) {
+                    alive += 1;
+                    threads.emplace_back(work);
+                }
+            }
         }
         for (auto& t : threads) t.join();
         if (gDlCancel) return "download: cancelled";
@@ -1673,6 +1884,19 @@ struct OrbisBgftDownloadParamEx {
     OrbisBgftDownloadParam params;
     unsigned int slot;
 };
+
+// المساحة الحرة على قرص الجهاز (إن توفرت الدالة في بيئة البناء)
+static long long freeDiskBytes(const char* path) {
+#ifdef XKPS_HAVE_STATVFS
+    struct statvfs sv;
+    if (statvfs(path, &sv) == 0 && sv.f_frsize > 0) {
+        return (long long)sv.f_bavail * (long long)sv.f_frsize;
+    }
+#else
+    (void)path;
+#endif
+    return -1;
+}
 
 // يحمل الملف ثم يسجّل تثبيته من ذاكرة الجهاز (BGFT الرسمي)
 static std::string install(const std::string& url, long long size, bool rangeOk) {
@@ -1804,21 +2028,52 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
     params.packageSubType = "";
     params.packageSize = (unsigned long)size;
 
-    // أولاً: تحميل واحد في خلفية النظام (BGFT). إذا فشل التسجيل نحمل الملف ثم نثبته
-    gMode = (url.find("/f/") != std::string::npos) ? 2 : 1;
+    // ===== اختيار طريقة النقل =====
+    // 1) رابط الهاتف (/f/): النظام يقرأ من خادم التطبيق أثناء رفع الملف من الجوال
+    // 2) وضع السكون: يسجّل التحميل في نظام PS4 نفسه فيكمل حتى بعد دخول الجهاز وضع الراحة
+    // 3) الوضع السريع (الافتراضي): تحميل محلي بعدة اتصالات متوازية ثم تثبيت من ذاكرة الجهاز
+    bool relayLink = url.find("/f/") != std::string::npos;
+    bool rest = !relayLink && gRestMode.load();
+    if (!relayLink && !rest && size > 0) {
+        // التحميل المحلي يحتاج مساحة الملف + مساحة التثبيت. لو المساحة ضيقة نستخدم وضع النظام مباشرة
+        long long freeB = freeDiskBytes("/user/data");
+        if (freeB > 0) {
+            // الوضع السريع (عدة اتصالات) يحتاج مساحة الملف + هامش بسيط، ولا يحتاج
+            // ضعف الحجم كما كان سابقاً — وهذا كان يرمي أي ملف كبير إلى تحميل النظام
+            // البطيء باتصال واحد (+99 ساعة). الترتيب الآن:
+            //   مساحة ≥ حجم الملف + 2GB  → وضع سريع (والتثبيت يحتاج تفريغ مساحة لاحقاً)
+            //   مساحة ≥ حجم×2 + 2GB      → وضع سريع ومعه مساحة التثبيت كاملة
+            //   أقل من ذلك              → وضع النظام (لا مجال لغيره)
+            long long needFast = size + (2LL << 30);
+            long long needRoom = size * 2 + (2LL << 30);
+            if (freeB < needFast) {
+                rest = true;
+                notify("low disk space - using system download");
+            } else if (freeB < needRoom) {
+                notify("fast mode - free space before install");
+            }
+        }
+    }
     gStage = 3;
     int task = -1;
-    ret = regUrl ? regUrl(&params, &task) : -1;
-    // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
-    if (ret && (unsigned)ret != 0x80990088u && regDebug) {
-        notify(hexError("direct register", ret).c_str());
-        task = -1;
-        ret = regDebug(&params, &task);
-        if (ret && (unsigned)ret != 0x80990088u) {
-            notify(hexError("debug register", ret).c_str());
-            params.contentUrl = url.c_str();
+    ret = -1;
+    if (relayLink || rest) {
+        gMode = relayLink ? 2 : 1;
+        ret = regUrl ? regUrl(&params, &task) : -1;
+        // طريقة fPKG: أولاً بملف الوصف ثم بالرابط نفسه
+        if (ret && (unsigned)ret != 0x80990088u && regDebug) {
+            notify(hexError("direct register", ret).c_str());
             task = -1;
             ret = regDebug(&params, &task);
+            if (ret && (unsigned)ret != 0x80990088u) {
+                notify(hexError("debug register", ret).c_str());
+                params.contentUrl = url.c_str();
+                task = -1;
+                ret = regDebug(&params, &task);
+            }
+        }
+        if (rest && ret && (unsigned)ret != 0x80990088u) {
+            notify("sleep mode unavailable - fast mode");
         }
     }
     if (ret && (unsigned)ret != 0x80990088u) {
@@ -2143,7 +2398,7 @@ static void checker() {
         gStage = 1;
         gState = 1;
         saveState();
-        std::string guess = fileNameFromUrl(url);
+        std::string guess = cleanGameName(fileNameFromUrl(url));
         setName(guess);
         size_t mark = url.find(":" + std::to_string(PORT) + "/f/");
         gRelayNow = mark == std::string::npos ? 0 : atoi(url.c_str() + url.find("/f/", mark) + 3);
@@ -2160,7 +2415,7 @@ static void checker() {
         if (ok) {
             url = info.url;
             setLink(url);
-            if (!info.fileName.empty()) setName(info.fileName);
+            if (!info.fileName.empty()) setName(cleanGameName(info.fileName));
             {
                 std::lock_guard<std::mutex> lk(taskLock);
                 gTaskUrl = url;
@@ -2172,6 +2427,19 @@ static void checker() {
                                std::to_string(info.size / 1048576) + " MB";
             notify(note.c_str());
             std::string answer = install(url, info.size, info.rangeOk);
+            if (gRestSwitch.exchange(false)) {
+                gRestMode = true;
+                gDlCancel = false;
+                gDlStop = false;
+                gState = 0;
+                gStage = 1;
+                {
+                    std::lock_guard<std::mutex> lk(queueLock);
+                    queue.push_back(url);
+                }
+                gDone++;
+                continue;
+            }
             notify(answer.c_str());
             if (gCancelGen != myGen) { gDone++; continue; }
             if (gAlreadyInstalled) {
@@ -2203,7 +2471,7 @@ static void checker() {
             }
         } else {
             if (gCancelGen != myGen) { gDone++; continue; }
-            if (!info.fileName.empty()) setName(info.fileName);
+            if (!info.fileName.empty()) setName(cleanGameName(info.fileName));
             setError(info.error);
             setErrorDetail(info.detail);
             logFailRecord("checkLink", info.detail.empty()
@@ -2304,6 +2572,17 @@ static bool taskPause() {
     if (ok) gPaused = true;
     return ok;
 }
+// تحويل المهمة الحالية إلى وضع السكون: يكمل التحميل بواسطة نظام PS4
+static bool switchToRestMode() {
+    if (gState != 2) return false;
+    gRestSwitch = true;
+    gDlPause = false;
+    gDlCancel = true;
+    int task = gTask;
+    if (task >= 0 && gStop) gStop(task);
+    return true;
+}
+
 static bool taskResume() {
     bool ok = false;
     int task = gTask;
@@ -2426,7 +2705,7 @@ static std::pair<bool, std::string> enqueueLink(const std::string& raw) {
         setErrorDetail("");
     }
     saveState();
-    return {true, "تمت إضافة الرابط إلى قائمة التثبيت"};
+    return {true, "تمت الإضافة إلى قائمة الانتظار — يرجى الانتظار قليلاً لبدء التحميل · Added to the waiting list — please wait a moment to start downloading"};
 }
 
 static const char* stageKey(int si) {
@@ -2458,7 +2737,6 @@ static std::string statusJson() {
     bool pausedNow = (gPaused || gDlPause || relayPaused) && state == 2;
     std::string name = getName();
     std::string err = getError();
-    std::string link = getLink();
     unsigned long long done = gProgDone;
     unsigned long long total = gProgTotal;
     unsigned long long spd = pausedNow ? 0 : gSpeedBps.load();
@@ -2483,13 +2761,15 @@ static std::string statusJson() {
     out += ",\"name\":\"" + jsonEscape(name) + "\"";
     out += ",\"error\":\"" + jsonEscape(err) + "\"";
     out += ",\"detail\":\"" + jsonEscape(getErrorDetail()) + "\"";
-    out += ",\"link\":\"" + jsonEscape(link) + "\"";
     out += ",\"done\":" + std::to_string(done);
     out += ",\"total\":" + std::to_string(total);
     out += ",\"pct\":" + std::string(pctBuf);
     out += ",\"speed\":" + std::to_string(spd);
     out += ",\"eta\":" + std::to_string(eta);
     out += ",\"paused\":" + std::string(pausedNow ? "true" : "false");
+    int qn = 0;
+    { std::lock_guard<std::mutex> lk(queueLock); qn = (int)queue.size(); }
+    out += ",\"queue\":" + std::to_string(qn);
     out += ",\"mode\":" + std::to_string((int)gMode);
     out += ",\"relay\":{\"active\":" + std::string(active ? "true" : "false") +
            ",\"id\":" + std::to_string(rid) +
@@ -2813,6 +3093,7 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
     <span id="stateTxt" class="small"></span>
   </div>
   <div id="taskName" class="taskname">لا توجد مهمة</div>
+  <div id="waitMsg" class="msg" style="display:none"></div>
   <div class="bar"><i id="bar"></i></div>
   <div style="display:flex;justify-content:space-between;align-items:flex-end">
     <span id="pct" class="pct">0%</span>
@@ -2826,7 +3107,6 @@ hr{border:0;border-top:1px solid var(--line);margin:14px 0}
   </div>
   <div id="err" class="err"></div>
   <div id="detail" class="small" style="display:none;margin-top:6px;color:#ff9a9a;direction:ltr;word-break:break-word"></div>
-  <div class="linkbox" id="linkBox"></div>
   <div class="btns">
     <button id="bPause" class="btn-y" onclick="act('pause')">⏸ إيقاف مؤقت</button>
     <button id="bResume" class="btn-g" onclick="act('resume')">▶ استئناف</button>
@@ -2900,6 +3180,11 @@ function render(s){
   st.textContent=s.stageAr||'جاهز';
   st.className='badge'+(s.stage===6?' fail':(s.paused?' warn':''));
   $('taskName').textContent=s.name||'لا توجد مهمة';
+  const wm=$('waitMsg');
+  if(Number(s.state)===0&&Number(s.queue||0)>0){
+    wm.innerHTML='⏳ تمت الإضافة إلى قائمة الانتظار — يرجى الانتظار قليلاً لبدء التحميل<br><span dir="ltr">Added to the waiting list — please wait a moment to start downloading</span>';
+    wm.style.display='block';
+  }else{wm.innerHTML='';wm.style.display='none'}
   const pct=Math.max(0,Math.min(100,Number(s.pct)||0));
   $('bar').style.width=pct+'%';
   $('pct').textContent=Math.round(pct)+'%';
@@ -2912,7 +3197,6 @@ function render(s){
   if(s.error){err.textContent=s.error;err.classList.add('show')}else{err.classList.remove('show')}
   const dt=$('detail');
   if(s.detail){dt.textContent='السبب: '+s.detail;dt.style.display='block'}else{dt.style.display='none'}
-  $('linkBox').textContent=s.link?('الرابط: '+s.link):'';
   const running=s.state===1||s.state===2;
   $('bPause').disabled=!(s.state===2&&!s.paused);
   $('bResume').disabled=!(s.state===2&&s.paused);
@@ -8039,12 +8323,17 @@ static std::vector<size_t> frames;          // مكان كل فريم داخل �
 static std::vector<uint32_t> slotPix[SLOTS];
 static std::atomic<long> slotReady[SLOTS];
 static std::atomic<long long> nextJob(0), nextShow(0);
+// مفكّكات الفيديو تعمل فقط عندما تكون الخلفية فيديو. الخلفية 2K لا تفك أي فريم
+// (سابقاً كانت 3 خيوط تفك 720p باستمرار وتأكل المعالج وتُبطئ التحميل).
+static std::atomic<bool> videoOn(false);
+static void videoPower(bool on) { videoOn = on; }
 
 // خيوط تفك الفريمات مسبقاً حتى لا يتعطل الرسم
 static void videoWorker() {
     std::unique_ptr<Jpeg> holder(new Jpeg());
     Jpeg& j = *holder;
     for (;;) {
+        while (!videoOn.load()) usleep(50000);   // الخلفية 2K: لا فك فيديو = معالج كامل للتحميل
         long long seq = nextJob++;
         while (seq - nextShow >= SLOTS) usleep(5000);
         int slot = (int)(seq % SLOTS);
@@ -8135,6 +8424,135 @@ static void musicStart() {
 
 }  // namespace xkmedia
 
+// ===== خلفية 2K مولّدة داخل التطبيق: حِدّة عالية وصفر لاق (بدون فك فيديو) =====
+namespace xkbg {
+static SDL_Texture* tex = nullptr;
+static std::vector<uint32_t> pix;
+static std::atomic<bool> videoMode(false);
+static std::atomic<int> phase(0);      // 0 لم تبدأ، 1 قيد البناء، 2 جاهزة
+static int outW = 0, outH = 0;
+
+static inline int clamp255(float v) {
+    int i = (int)(v + 0.5f);
+    return i < 0 ? 0 : (i > 255 ? 255 : i);
+}
+
+// يبني بكسل ARGB من ثلاثة مكوّنات مقيّدة 0..255
+static inline uint32_t shade(float r, float g, float b) {
+    return 0xFF000000u | ((uint32_t)clamp255(r) << 16) |
+           ((uint32_t)clamp255(g) << 8) | (uint32_t)clamp255(b);
+}
+
+// نرسم الخلفية بدقة 2560×1440 (أعلى من دقة الشاشة) ثم نُنزّلها: خطوط حادّة بدون نويز.
+// (النويز القديم كان يبيّن الخلفية رديئة على التلفزيون، و sinf لكل بكسل كان يبطّئ البناء.)
+static void build2k(std::vector<uint32_t>& img) {
+    const int SW = 2560, SH = 1440;
+    img.resize((size_t)SW * SH);
+    static float sinTab[1024];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 1024; i++) sinTab[i] = sinf((float)i * 6.2831853f / 1024.0f);
+        ready = true;
+    }
+    const float invW = 1.0f / (float)SW, invH = 1.0f / (float)SH;
+    for (int y = 0; y < SH; y++) {
+        float v = (y + 0.5f) * invH;
+        float ay = v - 0.30f;
+        for (int x = 0; x < SW; x++) {
+            float u = (x + 0.5f) * invW;
+            float ax = (u - 0.5f) * 1.77778f;
+            float glow = 1.0f / (1.0f + (ax * ax + ay * ay) * 5.0f);
+            glow *= glow;
+            float bx = (u - 1.05f) * 1.77778f, by = v - 1.05f;
+            float amber = 1.0f / (1.0f + (bx * bx + by * by) * 7.0f);
+            amber *= amber;
+            // شعاع قطري أنضف وأحدّ من جدول جيب (أسرع بكثير من sinf لكل بكسل)
+            float d = u * 0.82f + v * 0.58f;
+            float sw = sinTab[(int)(d * 2048.0f) & 1023];
+            float beam = sw > 0.0f ? sw : 0.0f;
+            beam = beam * beam;
+            beam = beam * beam;
+            beam = beam * beam;              // ^8: حافة معرّفة بلا نويز
+            float dy = v - 0.5f;
+            float vig = 1.0f - 0.55f * std::min(1.0f, (ax * ax + dy * dy) * 0.85f);
+            // لوح أيسر داكن خلف النص بحدّ ناعم
+            float panel = 0.76f + 0.24f * std::min(1.0f, std::max(0.0f, (u - 0.44f) * 2.5f));
+            float r = (4.0f + 9.0f * (1.0f - v)) * vig + glow * 14.0f + amber * 56.0f + beam * 78.0f;
+            float g = (12.0f + 30.0f * (1.0f - v)) * vig + glow * 92.0f + amber * 34.0f + beam * 108.0f;
+            float b = (10.0f + 16.0f * (1.0f - v)) * vig + glow * 56.0f + amber * 10.0f + beam * 48.0f;
+            r *= panel;
+            g *= panel;
+            b *= panel;
+            img[(size_t)y * SW + x] = shade(r, g, b);
+        }
+    }
+}
+
+static void downscale(const std::vector<uint32_t>& src, int SW, int SH,
+                      uint32_t* dst, int W, int H) {
+    std::vector<int> xs((size_t)W + 1);
+    for (int x = 0; x <= W; x++) xs[(size_t)x] = x * SW / W;
+    for (int y = 0; y < H; y++) {
+        int ya = y * SH / H;
+        int yb = std::max(ya + 1, (y + 1) * SH / H);
+        for (int x = 0; x < W; x++) {
+            int xa = xs[(size_t)x];
+            int xb = std::max(xa + 1, xs[(size_t)x + 1]);
+            unsigned r = 0, g = 0, b = 0, n = 0;
+            for (int sy = ya; sy < yb; sy++) {
+                const uint32_t* row = &src[(size_t)sy * SW];
+                for (int sx = xa; sx < xb; sx++) {
+                    uint32_t p = row[sx];
+                    r += (p >> 16) & 255u;
+                    g += (p >> 8) & 255u;
+                    b += p & 255u;
+                    n++;
+                }
+            }
+            if (!n) n = 1;
+            dst[(size_t)y * W + x] = 0xFF000000u | ((r / n) << 16) | ((g / n) << 8) | (b / n);
+        }
+    }
+}
+
+static void start(SDL_Window* win) {
+    int w = 1920, h = 1080;
+    if (win) SDL_GetWindowSize(win, &w, &h);
+    if (w <= 0 || h <= 0) { w = 1920; h = 1080; }
+    outW = w;
+    outH = h;
+    if (phase.exchange(1) != 0) return;
+    std::thread([] {
+        std::vector<uint32_t> big;
+        build2k(big);
+        std::vector<uint32_t> small((size_t)outW * (size_t)outH);
+        downscale(big, 2560, 1440, small.data(), outW, outH);
+        std::vector<uint32_t>().swap(big);
+        pix.swap(small);
+        phase = 2;
+    }).detach();
+}
+
+static bool draw(SDL_Renderer* r) {
+    if (phase.load() != 2 || pix.empty()) return false;
+    if (!tex) {
+        tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, outW, outH);
+        if (!tex) return false;
+        if (SDL_UpdateTexture(tex, nullptr, pix.data(), outW * 4) != 0) {
+            SDL_DestroyTexture(tex);
+            tex = nullptr;
+            return false;
+        }
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+    }
+    SDL_RenderCopy(r, tex, nullptr, nullptr);
+    return true;
+}
+
+static bool videoNow() { return videoMode.load(); }
+static void toggleVideo() { videoMode = !videoMode.load(); }
+}   // namespace xkbg
+
 int main(int, char**) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -8145,7 +8563,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v22");
+    notify("1 start v24 fast");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -8187,6 +8605,7 @@ int main(int, char**) {
 
     padOpen();
     xkmedia::videoOpen(r);
+    xkbg::start(win);
     xkmedia::musicStart();
     Uint32 frame = 0;
     unsigned int oldButtons = 0;
@@ -8203,17 +8622,20 @@ int main(int, char**) {
         while (SDL_PollEvent(&e)) {}
         Uint32 now = SDL_GetTicks();
         frame++;
-        box(r, 0, 0, 1920, 1080, 0, 0, 0);
-        if (xkmedia::videoDraw(r, now)) {
-            // الفيديو هو الخلفية
-        } else if (covers.empty()) {
+        bool videoBg = xkbg::videoNow();
+        xkmedia::videoPower(videoBg);        // لا فك فيديو عندما تكون الخلفية 2K
+        bool painted = false;
+        if (videoBg) painted = xkmedia::videoDraw(r, now);
+        if (!painted) painted = xkbg::draw(r);
+        if (!painted) box(r, 0, 0, 1920, 1080, 0, 0, 0);
+        if (!painted && covers.empty()) {
             for (int i = 0; i < 120; i++) {
                 int w = 5 + i % 9;
                 int x = (i * 397 + frame * (1 + i % 3)) % 1920;
                 int y = 1080 - (int)((frame * (4 + i % 6) + i * 211) % 1100);
                 box(r, x, y, w, w * 2, 0, 60 + (i * 37) % 160, 20);
             }
-        } else {
+        } else if (!painted) {
             for (int i = 0; i < 24; i++) {
                 int col = i % 8, move = (int)(frame * (1 + col % 2) + col * 137 + (i / 8) * 430) % 1290;
                 SDL_Rect d = {col * 244 - 10, col % 2 ? move - 240 : 1050 - move, 230, 230};
@@ -8241,6 +8663,11 @@ int main(int, char**) {
         if (state == 2 && (pressed & 0x8000)) {            // مربع: إيقاف مؤقت / متابعة
             bool ok = paused ? taskResume() : taskPause();
             if (!ok) notify("pause not available");
+        } else if (state == 2 && (pressed & 0x1000)) {     // مثلث: إكمال التحميل في وضع السكون
+            if (switchToRestMode()) notify("switching to sleep mode download");
+        } else if (pressed & 0x800) {                      // R1: تبديل الخلفية (2K / فيديو)
+            xkbg::toggleVideo();
+            notify(xkbg::videoNow() ? "background: video" : "background: 2K");
         } else if (state == 2 && (pressed & 0x2000)) {     // دائرة: إلغاء
             apiCancel();
             notify("cancelled");
@@ -8269,6 +8696,13 @@ int main(int, char**) {
             if (pct > 100) pct = 100;
             shown += (pct - shown) * 0.05;   // العداد يصعد بنعومة
             if (pct - shown < 0.5) shown = pct;
+            if (state == 0) {
+                int qn = 0;
+                { std::lock_guard<std::mutex> lk(queueLock); qn = (int)queue.size(); }
+                if (qn > 0)
+                    text(r, 140, 430, 3,
+                         "ADDED TO THE WAITING LIST - PLEASE WAIT A MOMENT TO START DOWNLOADING");
+            }
             text(r, 140, 480, 5, name.substr(0, 32));
             // أيقونة وتحتها شريط رفيع مثل PS4
             SDL_Rect ir = {140, 540, 340, 340};
@@ -8281,12 +8715,17 @@ int main(int, char**) {
             if (state == 1 || state == 2)   // لمعة متحركة
                 box(r, 146 + (frame * 5) % 300, 906, 28, 14, 180, 255, 200);
             text(r, 530, 560, 5, state == 2 && paused ? "PAUSED" : labels[si]);
+            if (state == 2)
+                text(r, 530, 600, 3,
+                     gMode == 3 ? "FAST MODE - MULTI CONNECTION"
+                                : (gMode == 1 ? "SYSTEM MODE (SLOW)" : "PHONE RELAY"));
             if (state == 2) {
-                text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL");
+                text(r, 140, 970, 3, "SQUARE: PAUSE / RESUME     CIRCLE: CANCEL     TRIANGLE: SLEEP MODE");
                 if (!paused && now - lastMove > 15000)
                     text(r, 530, 890, 3, "NO DATA " + std::to_string((now - lastMove) / 1000) + " S");
             }
             text(r, 530, 630, 16, std::to_string((int)shown) + "%");
+            if (gRestMode.load() && state == 2) text(r, 530, 720, 4, "SLEEP MODE DOWNLOAD");
             if (state == 0 || state == 2) {
                 char line[64];
                 snprintf(line, sizeof(line), "%.1f MB/S", gSpeedBps.load() / 1048576.0);
