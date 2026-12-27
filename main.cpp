@@ -599,7 +599,12 @@ static std::string cleanGameName(const std::string& raw) {
                 bool digits = true;
                 for (char c : tok) if (!isdigit((unsigned char)c)) { digits = false; break; }
                 // نُبقي أرقام الأجزاء (2، 3) ونحذف السنوات/الأحجام (2018، 1080)
-                if (digits && tok.size() >= 3 && !out.empty()) drop = true;
+                if (digits && tok.size() >= 3 && !out.empty()) {
+                    const long y = atol(tok.c_str());
+                    const bool isYear = tok.size() == 4 && y >= 1970 && y <= 2035;
+                    // نحذف الأرقام الطويلة (أحجام/تواريخ إصدار) لكن نُبقي سنة اسم اللعبة مثل PES 2016
+                    if (!isYear) drop = true;
+                }
             }
             if (!drop) { if (!out.empty()) out += ' '; out += tok; }
         }
@@ -1697,19 +1702,19 @@ static std::string downloadFile(const std::string& url, long long size, const st
         int workers = 2;
         if (relayLink) {
             workers = 2;
-        } else if (remain > 16LL * 1024 * 1024 * 1024) workers = 16;
-        else if (remain > 2LL * 1024 * 1024 * 1024) workers = 12;
-        else if (remain > 256LL * 1024 * 1024) workers = 10;
-        else if (remain > 32LL * 1024 * 1024) workers = 8;
+        } else if (remain > 16LL * 1024 * 1024 * 1024) workers = 20;
+        else if (remain > 2LL * 1024 * 1024 * 1024) workers = 16;
+        else if (remain > 256LL * 1024 * 1024) workers = 12;
+        else if (remain > 32LL * 1024 * 1024) workers = 10;
         else if (remain > 4LL * 1024 * 1024) workers = 6;
-        const int MAX_WORKERS = relayLink ? 2 : 24;
+        const int MAX_WORKERS = relayLink ? 2 : 32;
         if ((int)parts.size() < workers) workers = (int)parts.size();
         if (workers < 1) workers = 1;
         // كل طلب يغطي عدة مقاطع متتالية: اتصالات أقل بكثير = سرعة أعلى،
         // لكن نُبقي مقاطع كافية لكل خيط حتى لا تقل الاتصالات المتوازية
         int spanChunks = relayLink ? 2 : (int)parts.size() / (workers * 2);
         if (spanChunks < 1) spanChunks = 1;
-        if (spanChunks > 24) spanChunks = 24;
+        if (spanChunks > 32) spanChunks = 32;
 
         std::mutex partsLock, errLock, sideLock;
         std::atomic<bool> stop(false);
@@ -1841,7 +1846,7 @@ static std::string downloadFile(const std::string& url, long long size, const st
         // مراقب السرعة: يزيد الاتصالات تلقائياً إذا كانت السرعة ضعيفة
         unsigned long long lastDone = gProgDone.load(), lastT = nowMs();
         while (!stop && !gDlCancel) {
-            usleep(2000000);
+            usleep(1500000);
             unsigned long long cur = gProgDone.load();
             unsigned long long t2 = nowMs();
             double secs = (double)(t2 - lastT) / 1000.0;
@@ -1855,10 +1860,11 @@ static std::string downloadFile(const std::string& url, long long size, const st
                 empty = parts.empty();
             }
             if (empty && busy.load() <= 0) break;
-            double perConn = threads.empty() ? 0.0 : spd / (double)threads.size();
-            if (!relayLink && !empty && perConn < 4.0 * 1024 * 1024) {
+            int live = alive.load() > 0 ? alive.load() : 1;   // الخيوط الحيّة فقط
+            double perConn = spd / (double)live;
+            if (!relayLink && !empty && perConn < 5.0 * 1024 * 1024) {
                 int room = MAX_WORKERS - (int)threads.size();
-                int add = room < 4 ? room : 4;      // نصعد الاتصالات أسرع إذا كل اتصال بطيء
+                int add = room < 6 ? room : 6;      // نصعد الاتصالات أسرع إذا كل اتصال بطيء
                 for (int i = 0; i < add; i++) {
                     alive += 1;
                     threads.emplace_back(work);
@@ -2423,7 +2429,10 @@ static void checker() {
                 gTaskRange = info.rangeOk;
             }
             gProgTotal = (unsigned long long)info.size;
-            std::string note = "OK " + info.fileName.substr(0, 80) + " - " +
+            // الإشعار عند بداية التحميل يعرض اسم اللعبة فقط — بدون اسم الملف أو مصدره
+            std::string shown = getName();
+            if (shown.empty()) shown = "PKG";
+            std::string note = "OK " + shown.substr(0, 40) + " - " +
                                std::to_string(info.size / 1048576) + " MB";
             notify(note.c_str());
             std::string answer = install(url, info.size, info.rangeOk);
@@ -8322,11 +8331,73 @@ static std::vector<unsigned char> videoData;
 static std::vector<size_t> frames;          // مكان كل فريم داخل البيانات
 static std::vector<uint32_t> slotPix[SLOTS];
 static std::atomic<long> slotReady[SLOTS];
+// تكبير الفريم إلى دقة الشاشة بترشيح ثنائي الخطي (bilinear) بدل التكبير البسيط،
+// فيطلع الفيديو أنعم وأوضح على التلفزيون (كان يبدو مكسّر/رديء عند التكبير من 720p).
+static std::vector<uint32_t> slotBig[SLOTS];
+static std::vector<int> upX0, upY0;
+static std::vector<unsigned> upXW, upYW;
+static int vUpW = VW, vUpH = VH;
 static std::atomic<long long> nextJob(0), nextShow(0);
 // مفكّكات الفيديو تعمل فقط عندما تكون الخلفية فيديو. الخلفية 2K لا تفك أي فريم
 // (سابقاً كانت 3 خيوط تفك 720p باستمرار وتأكل المعالج وتُبطئ التحميل).
 static std::atomic<bool> videoOn(false);
 static void videoPower(bool on) { videoOn = on; }
+
+// جداول التكبير: موضع البكسل المصدر ووزنه لكل بكسل ناتج (16.16 مبدئياً بـ256)
+static void buildUpscaleTables(int dw, int dh) {
+    upX0.assign((size_t)dw, 0);
+    upXW.assign((size_t)dw, 0);
+    upY0.assign((size_t)dh, 0);
+    upYW.assign((size_t)dh, 0);
+    for (int x = 0; x < dw; x++) {
+        float fx = ((float)x + 0.5f) * (float)VW / (float)dw - 0.5f;
+        if (fx < 0.0f) fx = 0.0f;
+        int i0 = (int)fx;
+        float fr = fx - (float)i0;
+        if (i0 >= VW - 1) { i0 = VW - 1; fr = 0.0f; }
+        if (i0 < 0) i0 = 0;
+        upX0[(size_t)x] = i0;
+        upXW[(size_t)x] = (unsigned)(fr * 256.0f + 0.5f);
+    }
+    for (int y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) * (float)VH / (float)dh - 0.5f;
+        if (fy < 0.0f) fy = 0.0f;
+        int j0 = (int)fy;
+        float fr = fy - (float)j0;
+        if (j0 >= VH - 1) { j0 = VH - 1; fr = 0.0f; }
+        if (j0 < 0) j0 = 0;
+        upY0[(size_t)y] = j0;
+        upYW[(size_t)y] = (unsigned)(fr * 256.0f + 0.5f);
+    }
+}
+
+static void upscaleFrame(const uint32_t* src, uint32_t* dst) {
+    const int dw = vUpW, dh = vUpH;
+    for (int y = 0; y < dh; y++) {
+        const uint32_t* r0 = src + (size_t)upY0[(size_t)y] * VW;
+        int y1 = upY0[(size_t)y] + 1;
+        if (y1 > VH - 1) y1 = VH - 1;
+        const uint32_t* r1 = src + (size_t)y1 * VW;
+        const unsigned wy = upYW[(size_t)y], iwy = 256u - wy;
+        uint32_t* d = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x++) {
+            const int x0 = upX0[(size_t)x];
+            int x1 = x0 + 1;
+            if (x1 > VW - 1) x1 = VW - 1;
+            const unsigned wx = upXW[(size_t)x], iwx = 256u - wx;
+            const uint32_t a = r0[x0], b = r0[x1], c = r1[x0], e = r1[x1];
+            const unsigned w00 = iwy * iwx, w01 = iwy * wx;
+            const unsigned w10 = wy * iwx, w11 = wy * wx;
+            const unsigned R = ((((a >> 16) & 255u) * w00 + ((b >> 16) & 255u) * w01 +
+                                 ((c >> 16) & 255u) * w10 + ((e >> 16) & 255u) * w11) + 32768u) >> 16;
+            const unsigned G = ((((a >> 8) & 255u) * w00 + ((b >> 8) & 255u) * w01 +
+                                 ((c >> 8) & 255u) * w10 + ((e >> 8) & 255u) * w11) + 32768u) >> 16;
+            const unsigned B = (((a & 255u) * w00 + (b & 255u) * w01 +
+                                 (c & 255u) * w10 + (e & 255u) * w11) + 32768u) >> 16;
+            d[x] = 0xFF000000u | (R << 16) | (G << 8) | B;
+        }
+    }
+}
 
 // خيوط تفك الفريمات مسبقاً حتى لا يتعطل الرسم
 static void videoWorker() {
@@ -8347,11 +8418,12 @@ static void videoWorker() {
                 ok = jpegDecode(j, &videoData[at + 4], len, slotPix[slot].data(), VW, VH);
         }
         if (!ok) memset(slotPix[slot].data(), 0, slotPix[slot].size() * sizeof(uint32_t));
+        if (!slotBig[slot].empty()) upscaleFrame(slotPix[slot].data(), slotBig[slot].data());
         slotReady[slot] = seq;
     }
 }
 
-static void videoOpen(SDL_Renderer* r) {
+static void videoOpen(SDL_Renderer* r, SDL_Window* win) {
     videoData = b64(kVideo, sizeof(kVideo) / sizeof(*kVideo));
     for (size_t at = 0; at + 4 <= videoData.size();) {
         uint32_t len = 0;
@@ -8360,8 +8432,21 @@ static void videoOpen(SDL_Renderer* r) {
         frames.push_back(at);
         at += 4 + len;
     }
+    // دقة العرض: نكبّر الفريم بنفسنا إلى دقة الشاشة (حتى 2560×1440) بدل تكبير بسيط
+    int ow = 1920, oh = 1080;
+    if (win) SDL_GetWindowSize(win, &ow, &oh);
+    if (ow < VW) ow = VW;
+    if (oh < VH) oh = VH;
+    if (ow > 2560) ow = 2560;
+    if (oh > 1440) oh = 1440;
+    vUpW = ow;
+    vUpH = oh;
+    if (ow != VW || oh != VH) {
+        buildUpscaleTables(ow, oh);
+        for (int i = 0; i < SLOTS; i++) slotBig[i].resize((size_t)ow * (size_t)oh);
+    }
     videoTex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888,
-                                 SDL_TEXTUREACCESS_STREAMING, VW, VH);
+                                 SDL_TEXTUREACCESS_STREAMING, vUpW, vUpH);
     if (!videoTex || frames.empty()) {
         notify((std::string("video error: ") + SDL_GetError()).c_str());
         videoTex = nullptr;
@@ -8384,7 +8469,9 @@ static bool videoDraw(SDL_Renderer* r, Uint32 now) {
     int slot = (int)(seq % SLOTS);
     bool busy = gState == 1 || gState == 2;   // أثناء التحميل نجمّد الفيديو لتوفير المعالج
     if ((!have || (!busy && now - last >= 1000 / VFPS)) && slotReady[slot] == seq) {
-        SDL_UpdateTexture(videoTex, nullptr, slotPix[slot].data(), VW * 4);
+        const void* src = slotBig[slot].empty() ? (const void*)slotPix[slot].data()
+                                               : (const void*)slotBig[slot].data();
+        SDL_UpdateTexture(videoTex, nullptr, src, vUpW * 4);
         nextShow = seq + 1;
         // توقيت ثابت حتى لا تتقطع الحركة
         last = have && now - last < 3000 / VFPS ? last + 1000 / VFPS : now;
@@ -8563,7 +8650,7 @@ int main(int, char**) {
         sleep(10);
         abort();
     });
-    notify("1 start v24 fast");
+    notify("1 start v25 fast");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return fail("SDL_Init");
     SDL_Window* win = SDL_CreateWindow("XKPS", SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, 1920, 1080, 0);
@@ -8604,7 +8691,7 @@ int main(int, char**) {
     const int qx = 1500 - size / 2, qy = 540 - size / 2;
 
     padOpen();
-    xkmedia::videoOpen(r);
+    xkmedia::videoOpen(r, win);
     xkbg::start(win);
     xkmedia::musicStart();
     Uint32 frame = 0;
