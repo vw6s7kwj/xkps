@@ -26,6 +26,7 @@
 #include <vector>
 #include <deque>
 #include <map>
+#include <set>
 #include <utility>
 #include <functional>
 #include <dirent.h>
@@ -1032,6 +1033,188 @@ static std::string request(const std::string& url, int method, long long* size,
     return "OK";
 }
 
+
+// ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
+static const unsigned long long XK_CHUNK = 2ull << 20;    // 2MB لكل قطعة
+static const int XK_CONNS = 8;                            // 8 اتصالات متوازية
+static const unsigned long long XK_WINDOW = 24;           // نافذة القراءة المسبقة (48MB)
+
+struct PkgStream {
+    std::string url;
+    unsigned long long total = 0;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::map<unsigned long long, std::shared_ptr<std::vector<unsigned char>>> ready;
+    std::set<unsigned long long> inflight;
+    std::atomic<unsigned long long> nextFetch{0};
+    std::atomic<unsigned long long> readChunk{0};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+
+    unsigned long long count() const { return total ? (total + XK_CHUNK - 1) / XK_CHUNK : 0; }
+
+    void start(const std::string& u, unsigned long long size) {
+        url = u; total = size;
+        stop = false; failed = false;
+        nextFetch = 0; readChunk = 0;
+        { std::lock_guard<std::mutex> l(mtx); ready.clear(); inflight.clear(); }
+        int n = XK_CONNS;
+        if (count() < (unsigned long long)n) n = (int)count();
+        if (n < 1) n = 1;
+        for (int i = 0; i < n; i++) workers.emplace_back([this] { work(); });
+    }
+
+    void stopAll() {
+        stop = true;
+        cv.notify_all();
+        for (auto& t : workers) if (t.joinable()) t.join();
+        workers.clear();
+        std::lock_guard<std::mutex> l(mtx);
+        ready.clear();
+        inflight.clear();
+    }
+
+    void work() {
+        int tmpl = createTemplateRaw();
+        while (!stop) {
+            unsigned long long idx = nextFetch.load();
+            if (idx >= count()) break;
+            if (idx > readChunk.load() + XK_WINDOW) {
+                std::unique_lock<std::mutex> l(mtx);
+                cv.wait_for(l, std::chrono::milliseconds(200), [this, idx] {
+                    return stop.load() || idx <= readChunk.load() + XK_WINDOW;
+                });
+                continue;
+            }
+            if (!nextFetch.compare_exchange_weak(idx, idx + 1)) continue;
+            { std::lock_guard<std::mutex> l(mtx); inflight.insert(idx); }
+            unsigned long long off = idx * XK_CHUNK;
+            unsigned long long len = total - off < XK_CHUNK ? total - off : XK_CHUNK;
+            auto buf = std::make_shared<std::vector<unsigned char>>((size_t)len);
+            bool ok = false;
+            for (int attempt = 0; attempt < 3 && !stop; attempt++) {
+                long long gotLen = -1;
+                size_t got = 0;
+                std::string e;
+                int code = httpRequestEx(url, tmpl, 0, buf->data(), (size_t)len, off, &gotLen, &got, nullptr, &e);
+                if ((code == 206 || (code == 200 && off == 0)) && got == (size_t)len) { ok = true; break; }
+                usleep(300 * 1000);
+            }
+            if (!ok) {
+                failed = true;
+                stop = true;
+                cv.notify_all();
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> l(mtx);
+                inflight.erase(idx);
+                ready[idx] = buf;
+            }
+            cv.notify_all();
+        }
+        if (tmpl >= 0 && pDelTemplate) pDelTemplate(tmpl);
+    }
+};
+
+static PkgStream gStream;
+static std::atomic<bool> gStreamOn(false);
+
+struct PkgStreamStop {
+    ~PkgStreamStop() {
+        if (gStreamOn.exchange(false)) gStream.stopAll();
+    }
+};
+
+static bool sendAll(int c, const void* p, size_t n) {
+    const char* b = (const char*)p;
+    size_t sent = 0;
+    while (sent < n) {
+        int k = send(c, b + sent, n - sent, 0);
+        if (k <= 0) return false;
+        sent += (size_t)k;
+    }
+    return true;
+}
+
+static void answer(int c, const char* type, const std::string& body);
+
+// يخدم BGFT من الذاكرة: يقرأ من الإنترنت بـ 8 اتصالات ويعطي البيانات على 127.0.0.1
+static void servePkg(int c, const std::string& req, bool head) {
+    if (!gStreamOn.load() || !gStream.total) { answer(c, "text/plain", "no active download"); return; }
+    unsigned long long total = gStream.total;
+    unsigned long long start = 0, end = total - 1;
+    bool partial = false;
+    size_t r = req.find("bytes=");
+    if (r != std::string::npos) {
+        size_t p = r + 6;
+        while (p < req.size() && (req[p] == ' ' || req[p] == '\t')) p++;
+        if (p < req.size() && req[p] == '-') {
+            unsigned long long n = 0;
+            for (; p < req.size() && isdigit((unsigned char)req[p]); p++) n = n * 10 + (unsigned long long)(req[p] - '0');
+            if (n && n <= total) { start = total - n; partial = true; }
+        } else {
+            unsigned long long a = 0, b = 0;
+            bool hasA = false, hasB = false;
+            for (; p < req.size() && isdigit((unsigned char)req[p]); p++) { a = a * 10 + (unsigned long long)(req[p] - '0'); hasA = true; }
+            if (hasA) start = a;
+            if (p < req.size() && req[p] == '-') {
+                p++;
+                for (; p < req.size() && isdigit((unsigned char)req[p]); p++) { b = b * 10 + (unsigned long long)(req[p] - '0'); hasB = true; }
+                if (hasB && b >= start) end = b;
+            }
+            if (hasA) partial = true;
+        }
+    }
+    if (start >= total) { answer(c, "text/plain", "416"); return; }
+    if (end >= total) end = total - 1;
+    unsigned long long len = end - start + 1;
+    std::string hdr = std::string("HTTP/1.1 ") + (partial ? "206 Partial Content" : "200 OK") + "\r\n" +
+        "Content-Type: application/octet-stream\r\n" +
+        "Accept-Ranges: bytes\r\n" +
+        "Content-Length: " + std::to_string(len) + "\r\n";
+    if (partial)
+        hdr += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(total) + "\r\n";
+    hdr += "Connection: close\r\n\r\n";
+    if (!sendAll(c, hdr.data(), hdr.size())) return;
+    if (head) return;
+    unsigned long long first = start / XK_CHUNK;
+    gStream.readChunk.store(first);
+    if (gStream.nextFetch.load() < first) gStream.nextFetch.store(first);
+    gStream.cv.notify_all();
+    unsigned long long off = start;
+    while (off <= end) {
+        unsigned long long idx = off / XK_CHUNK;
+        std::shared_ptr<std::vector<unsigned char>> buf;
+        {
+            std::unique_lock<std::mutex> l(gStream.mtx);
+            gStream.readChunk.store(idx);
+            gStream.cv.notify_all();
+            while (!gStream.ready.count(idx) && !gStream.failed && !gStream.stop) {
+                if (!gStream.inflight.count(idx) && idx < gStream.nextFetch.load()) gStream.nextFetch.store(idx);
+                gStream.cv.wait_for(l, std::chrono::milliseconds(200));
+            }
+            auto it = gStream.ready.find(idx);
+            if (it == gStream.ready.end()) break;
+            buf = it->second;
+        }
+        unsigned long long base = idx * XK_CHUNK;
+        size_t from = (size_t)(off - base);
+        unsigned long long last = base + (unsigned long long)buf->size() - 1;
+        if (last > end) last = end;
+        size_t n = (size_t)(last - base + 1) - from;
+        if (!sendAll(c, buf->data() + from, n)) break;
+        off = last + 1;
+        if (off >= base + (unsigned long long)buf->size() && (off % XK_CHUNK) == 0) {
+            std::lock_guard<std::mutex> l(gStream.mtx);
+            gStream.ready.erase(idx);
+            gStream.readChunk.store(idx + 1);
+            gStream.cv.notify_all();
+        }
+    }
+}
+
 static int loadInternal(uint32_t id, const char* name) {
     int (*load)(uint32_t) = nullptr;
     int (*list)(int*, size_t, size_t*) = nullptr;
@@ -1089,7 +1272,7 @@ static const char* PAGE = R"XK(<!doctype html><html lang="ar" dir="rtl"><meta ch
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>XKPS</title>
 <style>body{font-family:sans-serif;background:#070b24;color:#eef6ff;padding:24px;max-width:480px;margin:auto}
 input,button{font:inherit;width:100%;box-sizing:border-box;padding:14px;border:0;border-radius:12px;margin-top:12px}button{background:#47e5ff}</style>
-<h1>XKPS</h1><p>المرحلة 2: التحميل</p><p id="s"></p><input id="u" dir="ltr" placeholder="رابط PKG"><button id="b">إرسال إلى PS4</button><p id="m"></p>
+<h1>XKPS</h1><p>المرحلة 2: التحميل</p><p id="s"></p><input id="u" dir="ltr" placeholder="رابط PKG مباشر (.pkg) - ألعاب فقط"><p style="font-size:13px;opacity:.75">يُقبل فقط رابط PKG مباشر (.pkg) — ألعاب فقط</p><button id="b">إرسال إلى PS4</button><p id="m"></p>
 <script>b.onclick=async()=>{try{const r=await fetch('/link',{method:'POST',body:u.value.trim()});m.textContent=await r.text()}catch(e){m.textContent='تعذر الاتصال بالـ PS4'}}
 setInterval(async()=>{try{s.textContent=await(await fetch('/status')).text()}catch(e){s.textContent='التطبيق مغلق أو الشبكة مقطوعة'}},2000)</script></html>)XK";
 
@@ -1121,11 +1304,12 @@ static void failJob(const char* web, const char* step, int code) {
 // صورة واسم اللعبة من داخل ملف PKG نفسه
 static std::vector<unsigned char> gIcon;
 static std::string gName;
+static std::string gCategory;   // CATEGORY من param.sfo (gd = لعبة)
 static std::atomic<int> gIconVer(0);
 static uint32_t be32(const unsigned char* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
 static uint32_t le32(const unsigned char* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static void readMeta(const std::string& url, const unsigned char* h) {
-    std::vector<unsigned char> icon; std::string name;
+    std::vector<unsigned char> icon; std::string name; std::string cat;
     uint32_t n = be32(h + 0x10), off = be32(h + 0x18);
     if (n && n <= 2048) {
         std::vector<unsigned char> tab(n * 32);
@@ -1143,11 +1327,13 @@ static void readMeta(const std::string& url, const unsigned char* h) {
                     size_t key = keys + (x[0] | (x[1] << 8)), val = (size_t)data + le32(x + 12);
                     if (key + 6 <= len && val < len && !memcmp(&d[key], "TITLE", 6))
                         name.assign((const char*)&d[val], strnlen((const char*)&d[val], len - val));
+                    if (key + 9 <= len && val < len && !memcmp(&d[key], "CATEGORY", 9))
+                        cat.assign((const char*)&d[val], strnlen((const char*)&d[val], len - val));
                 }
             }
     }
     std::lock_guard<std::mutex> l(jobLock);
-    gIcon.swap(icon); gName = name; gIconVer++;
+    gIcon.swap(icon); gName = name; gCategory = cat; gIconVer++;
 }
 
 static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
@@ -1177,6 +1363,15 @@ static void install(const std::string& url) {
     if (!size) { say("تعذر تحديد الحجم", "FAILED: unknown size"); return; }
     if (size > 100ULL << 30) { say("الملف أكبر من 100GB — مرفوض", "REFUSED: over 100GB"); return; }
     readMeta(url, h);
+    {
+        std::string cat;
+        { std::lock_guard<std::mutex> l(jobLock); cat = gCategory; }
+        if (!cat.empty() && cat != "gd") {
+            say("مرفوض: الملف ليس لعبة — CATEGORY=" + cat + " (يُقبل فقط ألعاب PKG)",
+                "REFUSED: not a game");
+            return;
+        }
+    }
     static char id[37];
     memcpy(id, h + 0x40, 36);
     char digest[65];
@@ -1186,11 +1381,25 @@ static void install(const std::string& url) {
         if (c == '"' || c == '\\' || (unsigned char)c <= 32) { say("الرابط يحتوي رموزًا غير صالحة", "FAILED: bad link"); return; }
         safe += c;
     }
+    // هل السيرفر يدعم Range؟ التحميل المتوازي يحتاجه
+    bool ranged = false;
+    {
+        static unsigned char probe[1];
+        long long pl = -1; size_t pg = 0; std::string pe;
+        int pc = httpRequestEx(url, -1, 0, probe, 1, 1, &pl, &pg, nullptr, &pe);
+        ranged = (pc == 206 && pg == 1);
+    }
+    PkgStreamStop streamGuard;
+    if (ranged) {
+        gStreamOn = true;
+        gStream.start(safe, size);
+    }
+    std::string pieceUrl = ranged ? ("http://127.0.0.1:" + std::to_string(PORT) + "/pkg") : safe;
     {
         std::lock_guard<std::mutex> l(jobLock);
         std::string n = std::to_string(size);
         manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
-            "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + safe + "\",\"fileOffset\":0,\"fileSize\":" + n +
+            "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + pieceUrl + "\",\"fileOffset\":0,\"fileSize\":" + n +
             ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
     }
     if (!jailbreak()) { say("فعّل GoldHEN", "FAILED: jailbreak"); return; }
@@ -1270,6 +1479,20 @@ static void install(const std::string& url) {
     }
 }
 
+static bool directPkgLink(const std::string& u) {
+    std::string l = toLowerStr(u);
+    size_t q = l.find('?');
+    std::string pth = q == std::string::npos ? l : l.substr(0, q);
+    if (pth.size() > 5 && pth.compare(pth.size() - 5, 5, ".html") == 0) return false;
+    if (pth.size() > 4 && pth.compare(pth.size() - 4, 4, ".htm") == 0) return false;
+    if (pth.size() > 4 && pth.compare(pth.size() - 4, 4, ".zip") == 0) return false;
+    if (pth.size() > 4 && pth.compare(pth.size() - 4, 4, ".rar") == 0) return false;
+    if (pth.size() > 3 && pth.compare(pth.size() - 3, 3, ".7z") == 0) return false;
+    if (l.find("mega.nz") != std::string::npos) return false;
+    if (l.find("drive.google.com") != std::string::npos) return false;
+    return true;
+}
+
 static void handle(int c) {
     timeval tv = {5, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1292,6 +1515,8 @@ static void handle(int c) {
         std::string url = req.substr(h + 4);
         if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0)
             answer(c, "text/plain", "الرابط غير صالح");
+        else if (!directPkgLink(url))
+            answer(c, "text/plain", "هذا رابط صفحة وليس ملف PKG مباشر — الصق رابط التحميل المباشر (.pkg)");
         else {
             if (busy.exchange(true)) answer(c, "text/plain", "يوجد تحميل شغال الآن");
             else {
@@ -1299,6 +1524,8 @@ static void handle(int c) {
                 answer(c, "text/plain", "وصل الرابط إلى PS4");
             }
         }
+    } else if (req.compare(0, 9, "GET /pkg ") == 0 || req.compare(0, 10, "HEAD /pkg ") == 0) {
+        servePkg(c, req, req[0] == 'H');
     } else if (req.compare(0, 11, "GET /m.json") == 0 || req.compare(0, 12, "HEAD /m.json") == 0) {
         std::string m;
         { std::lock_guard<std::mutex> l(jobLock); m = manifest; }
@@ -1324,7 +1551,7 @@ static void serve() {
     }
     for (;;) {
         int c = accept(s, nullptr, nullptr);
-        if (c >= 0) handle(c);
+        if (c >= 0) std::thread([c] { handle(c); }).detach();
         else usleep(100000);
     }
 }
