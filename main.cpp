@@ -1132,6 +1132,39 @@ static void readMeta(const std::string& url, const unsigned char* h) {
 
 static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
 
+// اتصال واحد مفتوح يبقى يقرأ بدل اتصال جديد لكل قطعة
+struct DlStream {
+    int c = -1, q = -1;
+    unsigned long long end = 0;   // نهاية الجزء المطلوب (غير شاملة)
+    void close() {
+        if (q >= 0) hDelReq(q);
+        if (c >= 0) hDelConn(c);
+        q = c = -1;
+    }
+    bool open(const std::string& url, unsigned long long from, unsigned long long size) {
+        close();
+        // أجزاء 256MB حتى لا نعتمد على أطوال أكبر من 4GB في طلب واحد
+        const unsigned long long seg = 256ull << 20;
+        end = size - from < seg ? size : from + seg;
+        c = hConn(hTemplate, url.c_str(), 0);
+        if (c >= 0) q = hReq(c, 0, url.c_str(), 0);
+        if (q >= 0) {
+            std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(end - 1);
+            hHeader(q, "Range", range.c_str(), 0);
+            hHeader(q, "Accept-Encoding", "identity", 0);
+            hHeader(q, "User-Agent", XK_UA, 0);
+            hHeader(q, "Accept", "*/*", 0);
+            int code = 0;
+            if (hSend(q, nullptr, 0) >= 0 && hStatus(q, &code) >= 0) {
+                if (code == 206) return true;
+                if (code == 200 && from == 0) { end = size; return true; }   // السيرفر يرسل الملف كاملاً
+            }
+        }
+        close();
+        return false;
+    }
+};
+
 static bool downloadFile(const std::string& url, unsigned long long size, const std::string& path) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
@@ -1140,28 +1173,40 @@ static bool downloadFile(const std::string& url, unsigned long long size, const 
     gTotal = size;
     unsigned long long done = 0, mark = 0;
     auto since = std::chrono::steady_clock::now();
+    const auto began = since;
     const char* error = nullptr;
     int fails = 0;
+    DlStream net;
     while (done < size && !error) {
         int cmd = gCmd.exchange(0);
-        if (cmd == 1) { gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused"); }
+        if (cmd == 1) { gPaused = true; gSpeed = 0; net.close(); say("متوقف مؤقتًا", "paused"); }
         else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
         else if (cmd == 3) { error = "تم إلغاء التحميل"; break; }
         if (gPaused) { usleep(200 * 1000); continue; }
-        size_t want = size - done < chunk ? (size_t)(size - done) : chunk;
-        long long len = -1;
-        size_t got = 0;
-        std::string err;
-        int code = httpRequestEx(url, -1, 0, buf.data(), want, done, &len, &got, nullptr, &err);
-        if (!((code == 206 || (code == 200 && done == 0 && want == size)) && got == want)) {
+        if (net.q < 0 && !net.open(url, done, size)) {
             if (++fails >= 10) error = "انقطع التنزيل أو السيرفر لا يدعم Range";
             else sleep(2);
             continue;
         }
-        fails = 0;
-        if (fwrite(buf.data(), 1, got, f) != got) { error = "فشل الكتابة — تأكد من المساحة"; break; }
+        size_t want = net.end - done < chunk ? (size_t)(net.end - done) : chunk;
+        size_t got = 0;
+        while (got < want) {
+            int n = hRead(net.q, buf.data() + got, (uint32_t)(want - got));
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        if (got && fwrite(buf.data(), 1, got, f) != got) { error = "فشل الكتابة — تأكد من المساحة"; break; }
         done += got;
         gDone = done;
+        if (got < want) {          // انقطع الاتصال: نكمل من نفس المكان
+            net.close();
+            if (got) fails = 0;
+            else if (++fails >= 10) error = "انقطع التنزيل أو السيرفر لا يدعم Range";
+            else sleep(2);
+            continue;
+        }
+        fails = 0;
+        if (done >= net.end) net.close();
         auto now = std::chrono::steady_clock::now();
         long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
         if (ms >= 2000) {
@@ -1174,8 +1219,16 @@ static bool downloadFile(const std::string& url, unsigned long long size, const 
             status = t;
         }
     }
+    net.close();
     if (fclose(f) && !error) error = "فشل الكتابة — تأكد من المساحة";
     gSpeed = 0;
+    {   // متوسط السرعة في السجل
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - began).count();
+        char m[64];
+        snprintf(m, sizeof(m), "avg %.2f MB/s", ms > 0 ? done * 1000.0 / ms / 1048576.0 : 0.0);
+        stage(m);
+    }
     if (error) { remove(path.c_str()); say(error, "download stopped"); return false; }
     return true;
 }
@@ -1212,7 +1265,7 @@ static void install(const std::string& url) {
     if (!size) { say("تعذر تحديد الحجم", "FAILED: unknown size"); return; }
     if (size > 100ULL << 30) { say("الملف أكبر من 100GB — مرفوض", "REFUSED: over 100GB"); return; }
     stage("read meta");
-    readMeta(url, h);
+    (void)&readMeta;   // موقوفة مؤقتًا للاختبار: قراءة صورة واسم اللعبة
     stage("meta ok");
     {
         std::string cat;
@@ -1330,6 +1383,16 @@ static void handle(int c) {
         std::string m;
         { std::lock_guard<std::mutex> l(jobLock); m = manifest; }
         answer(c, "application/json", req[0] == 'H' ? "" : m);
+    } else if (req.compare(0, 9, "GET /log ") == 0) {
+        // عرض آخر السجل في المتصفح: http://IP:12800/log
+        std::string t;
+        if (FILE* f = fopen("/data/xkps_log.txt", "rb")) {
+            if (fseek(f, -4000L, SEEK_END)) fseek(f, 0, SEEK_SET);
+            char part[4001];
+            t.assign(part, fread(part, 1, 4000, f));
+            fclose(f);
+        }
+        answer(c, "text/plain", t.empty() ? "no log" : t);
     } else if (req.compare(0, 11, "GET /status") == 0) {
         std::string t;
         { std::lock_guard<std::mutex> l(jobLock); t = status; }
@@ -1351,7 +1414,15 @@ static void serve() {
     }
     for (;;) {
         int c = accept(s, nullptr, nullptr);
-        if (c >= 0) std::thread([c] { handle(c); }).detach();
+        if (c >= 0) {
+            // حماية: أي استثناء في الطلب أو عند إنشاء الخيط لا يُغلق التطبيق
+            try {
+                std::thread([c] {
+                    try { handle(c); }
+                    catch (...) { close(c); stage("request error"); }
+                }).detach();
+            } catch (...) { close(c); stage("thread error"); usleep(100000); }
+        }
         else usleep(100000);
     }
 }
@@ -1944,6 +2015,8 @@ int main(int, char**) {
     const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(link.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
     const int s = 253 / (qr.getSize() + 4), size = qr.getSize() * s;
     const int qx = 1731 - size / 2, qy = 339 - size / 2;
+    stage("6 qr ok");
+    bool firstFrame = true;
 
     for (;;) {
         SDL_Event e;
@@ -1997,6 +2070,7 @@ int main(int, char**) {
             }
             SDL_RenderPresent(r);
             SDL_UpdateWindowSurface(win);
+            if (firstFrame) { firstFrame = false; stage("7 screen ok"); }
         }
         SDL_Delay(50);
     }
