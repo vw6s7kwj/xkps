@@ -838,6 +838,11 @@ struct OrbisBgftDownloadParam {
 
 static const int ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM = 0x10000;
 
+struct OrbisBgftDownloadParamEx {
+    OrbisBgftDownloadParam params;
+    unsigned int slot;
+};
+
 struct BgftProgress {
     uint32_t bits; int32_t errorResult;
     uint64_t length, transferred, lengthTotal, transferredTotal;
@@ -1362,6 +1367,57 @@ static void readMeta(const std::string& url, const unsigned char* h) {
 
 static std::atomic<unsigned long long> gDone(0), gTotal(0), gSpeed(0);
 
+static bool downloadFile(const std::string& url, unsigned long long size, const std::string& path) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) { say("تعذر إنشاء الملف", "FAILED: cannot create file"); return false; }
+    PkgStreamStop guard;
+    gStreamOn = true;
+    gStream.start(url, size);
+    gTotal = size;
+    unsigned long long done = 0, mark = 0;
+    auto since = std::chrono::steady_clock::now();
+    const char* error = nullptr;
+    for (unsigned long long idx = 0; idx < gStream.count() && !error; ) {
+        int cmd = gCmd.exchange(0);
+        if (cmd == 1) { gPaused = true; gSpeed = 0; say("متوقف مؤقتًا", "paused"); }
+        else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
+        else if (cmd == 3) { error = "تم إلغاء التحميل"; break; }
+        if (gPaused) { usleep(200 * 1000); continue; }
+        std::shared_ptr<std::vector<unsigned char>> buf;
+        {
+            std::unique_lock<std::mutex> l(gStream.mtx);
+            auto it = gStream.ready.find(idx);
+            if (it == gStream.ready.end()) {
+                if (gStream.failed) { error = "انقطع التنزيل أو السيرفر لا يدعم Range"; break; }
+                gStream.cv.wait_for(l, std::chrono::milliseconds(200));
+                continue;
+            }
+            buf = it->second;
+            gStream.ready.erase(it);
+        }
+        if (fwrite(buf->data(), 1, buf->size(), f) != buf->size()) { error = "فشل الكتابة — تأكد من المساحة"; break; }
+        done += buf->size();
+        gStream.readChunk.store(++idx);
+        gStream.cv.notify_all();
+        gDone = done;
+        auto now = std::chrono::steady_clock::now();
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
+        if (ms >= 2000) {
+            gSpeed = (done - mark) * 1000 / ms;
+            mark = done; since = now;
+            char t[160];
+            snprintf(t, sizeof(t), "التنزيل %d%% — %.2f / %.2f GB — %.2f MB/s",
+                     (int)(done * 100 / size), done / 1073741824.0, size / 1073741824.0, gSpeed / 1048576.0);
+            std::lock_guard<std::mutex> l(jobLock);
+            status = t;
+        }
+    }
+    if (fclose(f) && !error) error = "فشل الكتابة — تأكد من المساحة";
+    gSpeed = 0;
+    if (error) { remove(path.c_str()); say(error, "download stopped"); return false; }
+    return true;
+}
+
 static void install(const std::string& url) {
     gDone = 0; gTotal = 0; gSpeed = 0; gCmd = 0; gPaused = false;
     stage("--- new link");
@@ -1413,28 +1469,6 @@ static void install(const std::string& url) {
         if (c == '"' || c == '\\' || (unsigned char)c <= 32) { say("الرابط يحتوي رموزًا غير صالحة", "FAILED: bad link"); return; }
         safe += c;
     }
-    // روابط http ينزلها النظام مباشرة؛ الوسيط المحلي لروابط https فقط
-    bool ranged = false;
-    {
-        static unsigned char probe[1];
-        long long pl = -1; size_t pg = 0; std::string pe;
-        int pc = httpRequestEx(url, -1, 0, probe, 1, 1, &pl, &pg, nullptr, &pe);
-        ranged = (pc == 206 && pg == 1) && safe.compare(0, 8, "https://") == 0;
-    }
-    stage("start stream");
-    PkgStreamStop streamGuard;
-    if (ranged) {
-        gStreamOn = true;
-        gStream.start(safe, size);
-    }
-    std::string pieceUrl = ranged ? ("http://127.0.0.1:" + std::to_string(PORT) + "/pkg") : safe;
-    {
-        std::lock_guard<std::mutex> l(jobLock);
-        std::string n = std::to_string(size);
-        manifest = "{\"originalFileSize\":" + n + ",\"packageDigest\":\"" + digest +
-            "\",\"numberOfSplitFiles\":1,\"pieces\":[{\"url\":\"" + pieceUrl + "\",\"fileOffset\":0,\"fileSize\":" + n +
-            ",\"hashValue\":\"0000000000000000000000000000000000000000\"}]}";
-    }
     stage("jailbreak");
     if (!jailbreak()) { say("فعّل GoldHEN", "FAILED: jailbreak"); return; }
     stage("load modules");
@@ -1443,18 +1477,16 @@ static void install(const std::string& url) {
     int users = loadModule("libSceUserService.sprx");
     int (*appInit)() = nullptr;
     int (*bgftInit)(OrbisBgftInitParams*) = nullptr;
-    int (*regUrl)(OrbisBgftDownloadParam*, int*) = nullptr;
-    int (*regDebug)(OrbisBgftDownloadParam*, int*) = nullptr;
+    int (*regStorage)(OrbisBgftDownloadParamEx*, int*) = nullptr;
     int (*start)(int) = nullptr;
     int (*progress)(int, BgftProgress*) = nullptr;
     int (*userInit)(void*) = nullptr;
     int (*getUser)(int*) = nullptr;
-    symbol(bgft, "sceBgftServiceDownloadRegisterTask", regUrl);
-    symbol(bgft, "sceBgftServiceIntDebugDownloadRegisterPkg", regDebug);
+    symbol(bgft, "sceBgftServiceIntDownloadRegisterTaskByStorageEx", regStorage);
     if (!symbol(bgft, "sceBgftServiceDownloadGetProgress", progress))
         symbol(bgft, "sceBgftServiceIntDownloadGetProgress", progress);
     if (!symbol(util, "sceAppInstUtilInitialize", appInit) || !symbol(bgft, "sceBgftServiceInit", bgftInit) ||
-        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) || (!regDebug && !regUrl) ||
+        !symbol(bgft, "sceBgftServiceIntDownloadStartTask", start) || !regStorage ||
         !symbol(users, "sceUserServiceInitialize", userInit) || !symbol(users, "sceUserServiceGetForegroundUser", getUser)) {
         say("خدمات التثبيت غير متاحة", "FAILED: system functions"); return;
     }
@@ -1481,8 +1513,18 @@ static void install(const std::string& url) {
     OrbisBgftDownloadParam p;
     memset(&p, 0, sizeof(p));
     if ((ret = getUser(&p.userId))) { failJob("تعذر تحديد المستخدم", "user", ret); return; }
+    // 1) تنزيل الملف كاملاً إلى التخزين
+    std::string name;
+    for (const char* c = id; *c; c++) if (isalnum((unsigned char)*c) || *c == '-' || *c == '_') name += *c;
+    const std::string file = "/data/xkps_" + name + ".pkg", part = file + ".part";
+    stage("download to storage");
+    if (!downloadFile(safe, size, part)) return;
+    remove(file.c_str());
+    if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
+
+    // 2) التثبيت من التخزين
     static std::string local;
-    local = "http://127.0.0.1:" + std::to_string(PORT) + "/m.json";
+    local = "/user" + file;   // خدمة النظام ترى /data تحت /user/data
     p.entitlementType = 5;
     p.id = id;
     p.contentName = id;
@@ -1492,27 +1534,17 @@ static void install(const std::string& url) {
     p.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
     p.packageType = "PS4GD";
     p.packageSize = (unsigned long)size;
+    OrbisBgftDownloadParamEx ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.params = p;
     int task = -1;
-    stage("register task");
-    ret = -1;
-    // استدعاء debug يوقف التطبيق على هذا الجهاز، لذا نستخدمه فقط إذا لم توجد دالة url
-    if (regUrl) {
-        stage("register: url");
-        ret = regUrl(&p, &task);
-        if ((unsigned)ret == 0x80990004u) {   // رفض m.json، نجرب رابط ملف PKG نفسه
-            static std::string direct;
-            direct = pieceUrl;
-            p.contentUrl = direct.c_str();
-            task = -1;
-            stage("register: url direct");
-            ret = regUrl(&p, &task);
-        }
-    }
-    else if (regDebug) { stage("register: debug"); ret = regDebug(&p, &task); }
-    if (ret) { failJob("فشل تسجيل التحميل", "register", ret); return; }
+    stage("register: storage");
+    ret = regStorage(&ex, &task);
+    if (ret) { failJob("فشل تسجيل التثبيت", "register storage", ret); return; }
     stage("start task");
     if ((ret = start(task))) { failJob("فشل بدء التحميل", "start", ret); return; }
-    say("بدأ التحميل بخدمة النظام", "download started - see PS4 Notifications");
+    gDone = 0; gSpeed = 0;
+    say("بدأ التثبيت — تابع إشعارات PS4", "install started");
     unsigned long long last = 0;
     int idle = 0, step = 0;
     for (; progress;) {
