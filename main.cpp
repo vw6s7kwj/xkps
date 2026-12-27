@@ -2179,7 +2179,7 @@ static std::string install(const std::string& url, long long size, bool rangeOk)
         // 0xFFFFFFFF = الدالة غير موجودة بهذا النظام، يعني ما فيه مسار تنزيل بالنظام
         // أصلاً. هذي مو عطلة، فما نطلع إشعار خطأ — نكمل مباشرة على التحميل المحلي.
         bool hasUrlReg = regUrl || regDebug;
-        if (hasUrlReg) notify(hexError("url register", ret).c_str());
+        if (hasUrlReg && (relayLink || rest)) notify(hexError("url register", ret).c_str());
         logFailRecord("trace", hasUrlReg ? "url register failed - local fallback"
                                          : "url register unavailable - local download");
         static std::string file;
