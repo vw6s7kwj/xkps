@@ -822,10 +822,10 @@ static std::string request(const std::string& url, int method, long long* size,
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
 static const unsigned long long XK_CHUNK = 2ull << 20;   // 2MB لكل قطعة
-static const int XK_CONNS = 6;   // أقصى عدد اتصالات متوازية
-static const int XK_CONNS_START = 3;   // عدد البداية
-static const int XK_CONNS_MIN = 2;   // أقل عدد
-static const int XK_WINDOW = 8;   // أقصى قراءة مسبقة ~16MB
+static const int XK_CONNS = 2;   // تجربة باتصالين
+static const int XK_CONNS_START = 2;
+static const int XK_CONNS_MIN = 1;
+static const int XK_WINDOW = 4;   // قراءة مسبقة ~8MB
 static const int XK_TRY = 10;                             // محاولات لكل قطعة
 
 // عدد الاتصالات الفعلي: يقل تلقائيًا إذا رفض السيرفر الازدحام، ويرجع يرتفع لما تستقر الشبكة
@@ -834,10 +834,27 @@ static std::atomic<int> gErrStreak(0);   // أخطاء متتالية عامة: 
 static std::atomic<long long> gShrinkAt(0);   // آخر مرة خفّضنا التوازي (ms) — فترة تهدئة قبل الزيادة
 static std::atomic<int> gGoodChunks(0);       // قطع ناجحة متتالية عالميًا لرفع التوازي تدريجيًا
 
+// سجل آمن بين الخيوط ويُكتب للقرص فورًا (أول 300 سطر من كل تنزيل)
+static std::mutex traceLock;
+static std::atomic<int> gTraceLeft(300);
+static void trace(int id, const char* step, int v = 0) {
+    if (gTraceLeft.fetch_sub(1) <= 0) return;
+    std::lock_guard<std::mutex> l(traceLock);
+    int fd = open("/data/xkps_log.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    char m[96];
+    int n = snprintf(m, sizeof(m), "w%d %s 0x%X\n", id, step, (unsigned)v);
+    write(fd, m, n);
+    fsync(fd);
+    close(fd);
+}
+// طلب إرسال واحد في كل لحظة (مصافحة TLS)، والقراءة تبقى متوازية
+static std::mutex sendLock;
+
 // اتصال دائم لكل عامل: نفس الاتصال يخدم كل القطع (keep-alive)
 // بدل فتح اتصال جديد لكل قطعة — هذا كان يخنق السرعة ويسبب أخطاء الاتصال
 struct WorkerConn {
-    int c = -1, q = -1, code = 0;
+    int c = -1, q = -1, code = 0, id = 0;
     void closeReq() { if (q >= 0 && hDelReq) hDelReq(q); q = -1; }
     void close() { closeReq(); if (c >= 0 && hDelConn) hDelConn(c); c = -1; }
 
@@ -849,6 +866,7 @@ struct WorkerConn {
         for (int fresh = 0; fresh < 2; fresh++) {
             bool reused = (c >= 0);   // اتصال قديم معاد استخدامه؟ لو فشل نجرّب اتصالًا جديدًا فورًا
             if (c < 0) {
+                trace(id, "connect");
                 c = hConn(tmpl, url.c_str(), 0);
                 if (c < 0) { failCode = c; c = -1; return false; }
             }
@@ -860,7 +878,13 @@ struct WorkerConn {
             hHeader(q, "Accept-Encoding", "identity", 0);
             hHeader(q, "User-Agent", XK_UA, 0);
             hHeader(q, "Accept", "*/*", 0);
-            int ret = hSend(q, nullptr, 0);
+            trace(id, "send");
+            int ret;
+            {
+                std::lock_guard<std::mutex> sl(sendLock);
+                ret = hSend(q, nullptr, 0);
+            }
+            trace(id, "sent", ret);
             code = 0;
             if (ret < 0) { failCode = ret; close(); if (!reused) return false; continue; }
             if (hStatus(q, &code) < 0) { failCode = -2; close(); if (!reused) return false; continue; }
@@ -874,12 +898,14 @@ struct WorkerConn {
             int kind = -1;
             uint64_t declared = 0;
             if (hLength && hLength(q, &kind, &declared) >= 0) clen = (long long)declared;
+            trace(id, "read", code);
             size_t got = 0;
             while (got < len) {
                 int n = hRead(q, out + got, (uint32_t)(len - got));
                 if (n <= 0) break;
                 got += (size_t)n;
             }
+            trace(id, "read done", (int)got);
             if (got == len) {
                 if (code == 206 && kind != 0) { close(); return true; }   // الطول غير معروف: لا نعيد استخدامه
                 if (code == 206 && clen == (long long)len) closeReq();     // الجسم مطابق تمامًا: نعيد استخدام نفس الاتصال
@@ -909,6 +935,7 @@ struct PkgStream {
     std::atomic<bool> failed{false};
     std::atomic<int> windowLimit{XK_WINDOW};
     std::vector<pthread_t> workers;
+    int tmpls[XK_CONNS] = {};
 
     // خيوط التنزيل تحتاج مكدّس كبير: HTTPS (SSL) ينهار بالمكدّس الافتراضي الصغير
     struct WorkerArg { PkgStream* self; int id; };
@@ -947,6 +974,9 @@ struct PkgStream {
         int active = gConns.load();
         if (active > n) active = n;
         windowLimit = std::min(XK_WINDOW, std::max(8, active * 2));
+        // ننشئ كل القوالب قبل تشغيل أي خيط، حتى لا يتزامن الإنشاء مع الطلبات
+        for (int i = 0; i < n; i++) tmpls[i] = createTemplateRaw();
+        trace(-1, "templates ready", n);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 512 * 1024);
@@ -971,13 +1001,11 @@ struct PkgStream {
     }
 
     void work(int id) {
-        int tmpl = -1;
-        {   // إنشاء القوالب واحدًا واحدًا وليس من كل الخيوط بنفس اللحظة
-            static std::mutex tmplLock;
-            std::lock_guard<std::mutex> l(tmplLock);
-            tmpl = createTemplateRaw();
-        }
+        int tmpl = tmpls[id];
+        trace(id, "thread start", tmpl);
+        if (tmpl < 0) { failed = true; stop = true; cv.notify_all(); return; }
         WorkerConn net;
+        net.id = id;
         int rounds = 0;
         try { workLoop(id, tmpl, net, rounds); }
         catch (...) { throttleDown(); cv.notify_all(); }
@@ -1085,7 +1113,7 @@ struct PkgStream {
             {
                 std::lock_guard<std::mutex> l(mtx);
                 inflight.erase(idx);
-                ready[idx] = buf;
+                if (idx >= readChunk.load()) ready[idx] = buf;   // لا نحتفظ بقطعة انكتبت سابقًا
             }
             cv.notify_all();
         }
@@ -1593,9 +1621,22 @@ static void install(const std::string& url) {
     mkdir("/data/pkg", 0777);
     const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
     stage("download start");
-    (void)&downloadParallel;   // موقوف مؤقتًا: ينهار على الجهاز
-    stage("single download");
-    if (!downloadFile(safe, size, part)) return;
+    // العلامة تبقى إذا انهار التطبيق أثناء التوازي، فتكون المحاولة التالية باتصال واحد
+    const char* flag = "/data/xkps_parallel.flag";
+    bool ok;
+    if (FILE* m = fopen(flag, "rb")) {
+        fclose(m);
+        stage("single download");
+        ok = downloadFile(safe, size, part);
+    } else {
+        if (FILE* w = fopen(flag, "wb")) fclose(w);
+        gTraceLeft = 300;
+        gConns = XK_CONNS_START;
+        stage("parallel download x2");
+        ok = downloadParallel(safe, size, part);
+        remove(flag);
+    }
+    if (!ok) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
     if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
