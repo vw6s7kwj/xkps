@@ -822,10 +822,10 @@ static std::string request(const std::string& url, int method, long long* size,
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
 static const unsigned long long XK_CHUNK = 2ull << 20;   // 2MB لكل قطعة
-static const int XK_CONNS = 2;   // تجربة باتصالين
-static const int XK_CONNS_START = 2;
-static const int XK_CONNS_MIN = 1;
-static const int XK_WINDOW = 4;   // قراءة مسبقة ~8MB
+static const int XK_CONNS = 6;   // أقصى عدد اتصالات متوازية
+static const int XK_CONNS_START = 3;   // عدد البداية
+static const int XK_CONNS_MIN = 2;   // أقل عدد
+static const int XK_WINDOW = 8;   // أقصى قراءة مسبقة ~16MB
 static const int XK_TRY = 10;                             // محاولات لكل قطعة
 
 // عدد الاتصالات الفعلي: يقل تلقائيًا إذا رفض السيرفر الازدحام، ويرجع يرتفع لما تستقر الشبكة
@@ -834,27 +834,10 @@ static std::atomic<int> gErrStreak(0);   // أخطاء متتالية عامة: 
 static std::atomic<long long> gShrinkAt(0);   // آخر مرة خفّضنا التوازي (ms) — فترة تهدئة قبل الزيادة
 static std::atomic<int> gGoodChunks(0);       // قطع ناجحة متتالية عالميًا لرفع التوازي تدريجيًا
 
-// سجل آمن بين الخيوط ويُكتب للقرص فورًا (أول 300 سطر من كل تنزيل)
-static std::mutex traceLock;
-static std::atomic<int> gTraceLeft(300);
-static void trace(int id, const char* step, int v = 0) {
-    if (gTraceLeft.fetch_sub(1) <= 0) return;
-    std::lock_guard<std::mutex> l(traceLock);
-    int fd = open("/data/xkps_log.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) return;
-    char m[96];
-    int n = snprintf(m, sizeof(m), "w%d %s 0x%X\n", id, step, (unsigned)v);
-    write(fd, m, n);
-    fsync(fd);
-    close(fd);
-}
-// طلب إرسال واحد في كل لحظة (مصافحة TLS)، والقراءة تبقى متوازية
-static std::mutex sendLock;
-
 // اتصال دائم لكل عامل: نفس الاتصال يخدم كل القطع (keep-alive)
 // بدل فتح اتصال جديد لكل قطعة — هذا كان يخنق السرعة ويسبب أخطاء الاتصال
 struct WorkerConn {
-    int c = -1, q = -1, code = 0, id = 0;
+    int c = -1, q = -1, code = 0;
     void closeReq() { if (q >= 0 && hDelReq) hDelReq(q); q = -1; }
     void close() { closeReq(); if (c >= 0 && hDelConn) hDelConn(c); c = -1; }
 
@@ -866,7 +849,6 @@ struct WorkerConn {
         for (int fresh = 0; fresh < 2; fresh++) {
             bool reused = (c >= 0);   // اتصال قديم معاد استخدامه؟ لو فشل نجرّب اتصالًا جديدًا فورًا
             if (c < 0) {
-                trace(id, "connect");
                 c = hConn(tmpl, url.c_str(), 0);
                 if (c < 0) { failCode = c; c = -1; return false; }
             }
@@ -878,13 +860,7 @@ struct WorkerConn {
             hHeader(q, "Accept-Encoding", "identity", 0);
             hHeader(q, "User-Agent", XK_UA, 0);
             hHeader(q, "Accept", "*/*", 0);
-            trace(id, "send");
-            int ret;
-            {
-                std::lock_guard<std::mutex> sl(sendLock);
-                ret = hSend(q, nullptr, 0);
-            }
-            trace(id, "sent", ret);
+            int ret = hSend(q, nullptr, 0);
             code = 0;
             if (ret < 0) { failCode = ret; close(); if (!reused) return false; continue; }
             if (hStatus(q, &code) < 0) { failCode = -2; close(); if (!reused) return false; continue; }
@@ -898,14 +874,12 @@ struct WorkerConn {
             int kind = -1;
             uint64_t declared = 0;
             if (hLength && hLength(q, &kind, &declared) >= 0) clen = (long long)declared;
-            trace(id, "read", code);
             size_t got = 0;
             while (got < len) {
                 int n = hRead(q, out + got, (uint32_t)(len - got));
                 if (n <= 0) break;
                 got += (size_t)n;
             }
-            trace(id, "read done", (int)got);
             if (got == len) {
                 if (code == 206 && kind != 0) { close(); return true; }   // الطول غير معروف: لا نعيد استخدامه
                 if (code == 206 && clen == (long long)len) closeReq();     // الجسم مطابق تمامًا: نعيد استخدام نفس الاتصال
@@ -935,7 +909,6 @@ struct PkgStream {
     std::atomic<bool> failed{false};
     std::atomic<int> windowLimit{XK_WINDOW};
     std::vector<pthread_t> workers;
-    int tmpls[XK_CONNS] = {};
 
     // خيوط التنزيل تحتاج مكدّس كبير: HTTPS (SSL) ينهار بالمكدّس الافتراضي الصغير
     struct WorkerArg { PkgStream* self; int id; };
@@ -974,9 +947,6 @@ struct PkgStream {
         int active = gConns.load();
         if (active > n) active = n;
         windowLimit = std::min(XK_WINDOW, std::max(8, active * 2));
-        // ننشئ كل القوالب قبل تشغيل أي خيط، حتى لا يتزامن الإنشاء مع الطلبات
-        for (int i = 0; i < n; i++) tmpls[i] = createTemplateRaw();
-        trace(-1, "templates ready", n);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 512 * 1024);
@@ -1001,11 +971,13 @@ struct PkgStream {
     }
 
     void work(int id) {
-        int tmpl = tmpls[id];
-        trace(id, "thread start", tmpl);
-        if (tmpl < 0) { failed = true; stop = true; cv.notify_all(); return; }
+        int tmpl = -1;
+        {   // إنشاء القوالب واحدًا واحدًا وليس من كل الخيوط بنفس اللحظة
+            static std::mutex tmplLock;
+            std::lock_guard<std::mutex> l(tmplLock);
+            tmpl = createTemplateRaw();
+        }
         WorkerConn net;
-        net.id = id;
         int rounds = 0;
         try { workLoop(id, tmpl, net, rounds); }
         catch (...) { throttleDown(); cv.notify_all(); }
@@ -1113,7 +1085,7 @@ struct PkgStream {
             {
                 std::lock_guard<std::mutex> l(mtx);
                 inflight.erase(idx);
-                if (idx >= readChunk.load()) ready[idx] = buf;   // لا نحتفظ بقطعة انكتبت سابقًا
+                ready[idx] = buf;
             }
             cv.notify_all();
         }
@@ -1621,22 +1593,9 @@ static void install(const std::string& url) {
     mkdir("/data/pkg", 0777);
     const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
     stage("download start");
-    // العلامة تبقى إذا انهار التطبيق أثناء التوازي، فتكون المحاولة التالية باتصال واحد
-    const char* flag = "/data/xkps_parallel.flag";
-    bool ok;
-    if (FILE* m = fopen(flag, "rb")) {
-        fclose(m);
-        stage("single download");
-        ok = downloadFile(safe, size, part);
-    } else {
-        if (FILE* w = fopen(flag, "wb")) fclose(w);
-        gTraceLeft = 300;
-        gConns = XK_CONNS_START;
-        stage("parallel download x2");
-        ok = downloadParallel(safe, size, part);
-        remove(flag);
-    }
-    if (!ok) return;
+    (void)&downloadParallel;   // موقوف مؤقتًا: ينهار على الجهاز
+    stage("single download");
+    if (!downloadFile(safe, size, part)) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
     if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
@@ -2269,6 +2228,14 @@ static const char* const kAtlas[] = {
 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 };
 static SDL_Texture* fontTex = nullptr;
+// مستطيل بزوايا دائرية، يُرسم سطرًا سطرًا
+static void roundBox(SDL_Renderer* r, int x, int y, int w, int h, int rad, int R, int G, int B) {
+    for (int i = 0; i < h; i++) {
+        int d = i < rad ? rad - i : (i >= h - rad ? i - (h - rad - 1) : 0);
+        int in = d ? rad - (int)std::sqrt((double)(rad * rad - d * d)) : 0;
+        box(r, x + in, y + i, w - 2 * in, 1, R, G, B);
+    }
+}
 static void text(SDL_Renderer* r, int x, int y, const std::string& t, int h) {
     for (size_t i = 0; i < t.size(); i++) {
         int c = (unsigned char)t[i] - 32;
@@ -2386,7 +2353,7 @@ int main(int, char**) {
         if (clockNow) clockNow(now);
         // لا نعيد الرسم إلا عند حدوث تغيير، لتخفيف الحمل على المعالج
         std::string key = std::to_string(tab) + "/" + std::to_string(done) + "/" + std::to_string(iconSeen) + "/" +
-            std::to_string(now[4]) + "/" + std::to_string(speed) + "/" + std::to_string(games.size());
+            std::to_string(now[4]) + "/" + std::to_string(speed) + "/" + std::to_string(games.size()) + (gPaused ? "p" : "");
         if (key != shown) {
             shown = key;
             char line[96];
@@ -2401,13 +2368,27 @@ int main(int, char**) {
                     for (int x = 0; x < qr.getSize(); x++)
                         if (qr.getModule(x, y)) box(r, qx + x * s, qy + y * s, s, s, 10, 10, 20);
                 int pct = total ? (int)std::min(100ULL, done * 100 / total) : 0;
-                box(r, 510, 450, 440, 16, 60, 75, 95);
-                box(r, 510, 450, 440 * pct / 100, 16, 110, 245, 130);
-                snprintf(line, sizeof(line), "%d%%", pct); text(r, 970, 438, line, 36);
-                snprintf(line, sizeof(line), "%.2f / %.2f GB", done / 1073741824.0, total / 1073741824.0); text(r, 510, 505, line, 32);
+                // تفاصيل التحميل داخل البطاقة الوسطى
+                snprintf(line, sizeof(line), "%.2f / %.2f GB", done / 1073741824.0, total / 1073741824.0); text(r, 510, 460, line, 40);
                 unsigned long long eta = speed && total > done ? (total - done) / speed : 0;
-                snprintf(line, sizeof(line), "%lluh %02llum", eta / 3600, eta / 60 % 60); text(r, 910, 505, line, 32);
-                snprintf(line, sizeof(line), "%.2f MB/s", speed / 1048576.0); text(r, 510, 550, line, 32);
+                snprintf(line, sizeof(line), "%.2f MB/s", speed / 1048576.0); text(r, 510, 520, line, 32);
+                snprintf(line, sizeof(line), "%lluh %02llum", eta / 3600, eta / 60 % 60); text(r, 910, 520, line, 32);
+
+                // شريط التحميل تحت غلاف اللعبة
+                roundBox(r, 70, 742, 390, 100, 22, 110, 245, 130);   // إطار
+                roundBox(r, 72, 744, 386, 96, 20, 9, 18, 38);        // خلفية
+                snprintf(line, sizeof(line), "%d%%", pct); text(r, 94, 754, line, 44);
+                if (gPaused) text(r, 436 - 6 * 14, 762, "PAUSED", 28);
+                roundBox(r, 94, 808, 342, 18, 9, 38, 54, 82);        // المسار
+                if (total && done) {
+                    int fill = (int)std::min(342ULL, done * 342 / total);
+                    if (fill < 18) fill = 18;
+                    if (gPaused) roundBox(r, 94, 808, fill, 18, 9, 255, 190, 70);
+                    else {
+                        roundBox(r, 94, 808, fill, 18, 9, 110, 245, 130);
+                        box(r, 103, 811, fill - 18, 3, 196, 255, 205);    // لمعة
+                    }
+                }
             } else if (tab == 1) {
                 for (size_t i = 0; i < games.size() && i < 9; i++) text(r, 110, 340 + (int)i * 60, games[games.size() - 1 - i], 40);
             } else if (tab == 3) {
