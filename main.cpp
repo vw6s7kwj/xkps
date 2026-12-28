@@ -215,8 +215,10 @@ inline std::string home()        { return "\x1b[H"; }
 inline std::string clear_line()  { return "\x1b[2K"; }
 
 inline int width() {
+#ifdef TIOCGWINSZ
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+#endif
     const char* cols = std::getenv("COLUMNS");
     if (cols && *cols) {
         const int v = std::atoi(cols);
@@ -227,8 +229,10 @@ inline int width() {
 
 // Rows available for the screen (0 when the terminal does not report it).
 inline int height() {
+#ifdef TIOCGWINSZ
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
+#endif
     const char* rows = std::getenv("LINES");
     if (rows && *rows) {
         const int v = std::atoi(rows);
