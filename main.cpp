@@ -3,14 +3,13 @@
 // ----------------------------------------------------------------------------
 //  Everything is in this one file, in dependency order:
 //      util  -> term -> theme -> font -> net -> pkg -> qr -> ui -> main
-//  No third-party libraries: plain C++17 + pthreads (the transfer runs on a
+//  No third-party libraries: plain C++11 + pthreads (the transfer runs on a
 //  worker thread while the screen redraws at ~10 fps).
 //
 //  build:
 //      g++ -std=c++17 -O2 -Wall -Wextra -pthread main.cpp -o ps4dl
 //
-//  IMPORTANT: C++17 is required (std::filesystem). Build systems must pass
-//  -std=c++17; C++14 builds will fail before compiling this source.
+//  IMPORTANT: Builds with C++11 or newer (std::filesystem is not used).
 //
 //  run:
 //      ./ps4dl get <url|file> [target]        download, live screen
@@ -35,14 +34,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/ioctl.h>
@@ -50,7 +47,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#ifndef PS4DL_CONSOLE
 #include <sys/wait.h>
+#endif
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -58,8 +57,11 @@
 #include <csignal>
 #include <mutex>
 
-#if __cplusplus < 201703L
-#error "XKPS4/ps4dl requires C++17 or newer. Add -std=c++17 to the compiler flags."
+// PS4 (OpenOrbis targets FreeBSD)
+#if defined(__FreeBSD__) || defined(PS4DL_PS4)
+#define PS4DL_CONSOLE 1
+#define SDL_MAIN_HANDLED
+#include <SDL2/SDL.h>
 #endif
 
 
@@ -74,7 +76,107 @@
 
 namespace ps4dl {
 
-namespace fs = std::filesystem;
+// Small POSIX replacement for the parts of std::filesystem used here (C++11).
+namespace fs {
+
+class path {
+public:
+    path() {}
+    path(const std::string& s) : s_(s) {}
+    path(const char* s) : s_(s) {}
+    const std::string& string() const { return s_; }
+    operator const std::string&() const { return s_; }
+    bool empty() const { return s_.empty(); }
+    path filename() const {
+        const size_t p = s_.find_last_of('/');
+        return path(p == std::string::npos ? s_ : s_.substr(p + 1));
+    }
+    path parent_path() const {
+        const size_t p = s_.find_last_of('/');
+        if (p == std::string::npos) return path();
+        return path(p == 0 ? std::string("/") : s_.substr(0, p));
+    }
+    path extension() const {
+        const std::string n = filename().string();
+        const size_t p = n.find_last_of('.');
+        if (p == std::string::npos || p == 0 || n == "..") return path();
+        return path(n.substr(p));
+    }
+    path stem() const {
+        const std::string n = filename().string();
+        return path(n.substr(0, n.size() - extension().string().size()));
+    }
+private:
+    std::string s_;
+};
+
+inline path operator/(const path& a, const path& b) {
+    if (a.empty() || (!b.empty() && b.string()[0] == '/')) return b;
+    const std::string& s = a.string();
+    return path(s[s.size() - 1] == '/' ? s + b.string() : s + "/" + b.string());
+}
+
+inline std::error_code last_error() { return std::error_code(errno, std::generic_category()); }
+
+inline bool exists(const path& p) {
+    struct stat st;
+    return ::stat(p.string().c_str(), &st) == 0;
+}
+inline bool is_regular_file(const path& p, std::error_code&) {
+    struct stat st;
+    return ::stat(p.string().c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+inline bool is_directory(const path& p, std::error_code&) {
+    struct stat st;
+    return ::stat(p.string().c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+inline uint64_t file_size(const path& p) {
+    struct stat st;
+    return ::stat(p.string().c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+}
+inline path current_path(std::error_code& ec) {
+    char buf[4096];
+    ec.clear();
+    if (!::getcwd(buf, sizeof(buf))) { ec = last_error(); return path(); }
+    return path(buf);
+}
+inline path absolute(const path& p, std::error_code& ec) {
+    ec.clear();
+    if (!p.empty() && p.string()[0] == '/') return p;
+    const path cwd = current_path(ec);
+    return ec ? p : cwd / p;
+}
+inline path absolute(const path& p) { std::error_code ec; return absolute(p, ec); }
+inline path canonical(const path& p, std::error_code& ec) { return absolute(p, ec); }
+
+inline void create_directories(const path& p, std::error_code& ec) {
+    ec.clear();
+    const std::string& s = p.string();
+    for (size_t i = 1; i <= s.size(); ++i) {
+        if (i != s.size() && s[i] != '/') continue;
+        const std::string part = s.substr(0, i);
+        if (::mkdir(part.c_str(), 0777) != 0 && errno != EEXIST) { ec = last_error(); return; }
+    }
+    if (!is_directory(p, ec)) ec = std::make_error_code(std::errc::not_a_directory);
+}
+
+enum class copy_options { overwrite_existing };
+
+inline void copy_file(const path& from, const path& to, copy_options, std::error_code& ec) {
+    ec.clear();
+    std::ifstream in(from.string(), std::ios::binary);
+    std::ofstream out(to.string(), std::ios::binary | std::ios::trunc);
+    if (!in || !out) { ec = std::make_error_code(std::errc::io_error); return; }
+    char buf[65536];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        out.write(buf, in.gcount());
+    }
+    out.flush();
+    if (in.bad() || !out) ec = std::make_error_code(std::errc::io_error);
+}
+
+}  // namespace fs
 
 // --- time -------------------------------------------------------------------
 inline uint64_t now_ms() {
@@ -186,6 +288,8 @@ namespace term {
 
 struct Rgb {
     int r = 255, g = 255, b = 255;
+    Rgb() {}
+    Rgb(int red, int green, int blue) : r(red), g(green), b(blue) {}
 };
 
 inline bool supports_color() {
@@ -222,7 +326,7 @@ inline std::string home()        { return "\x1b[H"; }
 inline std::string clear_line()  { return "\x1b[2K"; }
 
 inline int width() {
-#ifdef TIOCGWINSZ
+#if defined(TIOCGWINSZ) && !defined(PS4DL_CONSOLE)
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
 #endif
@@ -236,7 +340,7 @@ inline int width() {
 
 // Rows available for the screen (0 when the terminal does not report it).
 inline int height() {
-#ifdef TIOCGWINSZ
+#if defined(TIOCGWINSZ) && !defined(PS4DL_CONSOLE)
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
 #endif
@@ -493,7 +597,7 @@ inline std::vector<std::string> render(const std::string& text, bool wide) {
         for (int r = 0; r < kRows; ++r) {
             for (int c = 0; c < kCols; ++c) {
                 const bool on = g.rows[r][c] == '#';
-                out[static_cast<size_t>(r)] += std::string(on ? cell : cell, on ? '#' : '.');
+                out[static_cast<size_t>(r)] += std::string(cell, on ? '#' : '.');
             }
             out[static_cast<size_t>(r)] += std::string(gap * cell, '.');
         }
@@ -752,7 +856,7 @@ DownloadResult transfer_body(int fd,
 
     FILE* f = std::fopen(part.c_str(), resume_from > 0 ? "r+b" : "wb");
     if (!f) { res.err = "cannot open " + part; return res; }
-    if (resume_from > 0 && std::fseek(f, static_cast<long>(resume_from), SEEK_SET) != 0) {
+    if (resume_from > 0 && ::fseeko(f, static_cast<off_t>(resume_from), SEEK_SET) != 0) {
         std::fclose(f);
         res.err = "cannot seek inside " + part;
         return res;
@@ -949,6 +1053,7 @@ DownloadResult http_get(const std::string& url,
 // ---------------------------------------------------------------------------
 //  HTTPS through curl  (fork + poll so we still get live progress)
 // ---------------------------------------------------------------------------
+#ifndef PS4DL_CONSOLE
 uint64_t curl_probe_total(const std::string& url) {
     const std::string cmd = "curl -sIL --max-time 20 " + shell_quote(url) + " 2>/dev/null";
     FILE* p = ::popen(cmd.c_str(), "r");
@@ -1024,6 +1129,15 @@ DownloadResult curl_download(const std::string& url,
     return res;
 }
 
+#else
+DownloadResult curl_download(const std::string&, const std::string&,
+                             const ProgressFn&, std::atomic<bool>*) {
+    DownloadResult res;
+    res.err = "https:// is not supported on PS4 (use http://)";
+    return res;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 //  file:// and bare local paths
 // ---------------------------------------------------------------------------
@@ -1036,7 +1150,8 @@ DownloadResult local_copy(const std::string& src,
     if (!in) { res.err = "cannot open source file: " + src; return res; }
 
     in.seekg(0, std::ios::end);
-    const auto total = static_cast<uint64_t>(in.tellg());
+    const auto end_pos = in.tellg();
+    const uint64_t total = (end_pos > 0) ? static_cast<uint64_t>(end_pos) : 0;
     in.seekg(0, std::ios::beg);
 
     // Same contract as the network paths: work on "<target>.part" and only
@@ -1353,7 +1468,7 @@ bool Package::parse_entries(std::string& err) {
     const uint64_t name_base = static_cast<uint64_t>(hdr_.tableOffset) + table_size;
     size_t name_len = static_cast<size_t>(std::min<uint64_t>(std::max<uint32_t>(hdr_.entryDataSize, 4096),
                                                              64 * 1024));
-    if (name_base + name_len > size_) name_len = static_cast<size_t>(size_ - name_base);
+    if (name_base >= size_) name_len = 0; else if (name_len > size_ - name_base) name_len = static_cast<size_t>(size_ - name_base);
     std::vector<uint8_t> names(name_len > 0 ? name_len : 0);
     if (name_len > 0) read_at(name_base, names.data(), names.size());
 
@@ -1541,7 +1656,9 @@ private:
     Theme theme_;
 };
 
-}  // namespace ps4dl// ============================================================================
+}  // namespace ps4dl
+
+// ============================================================================
 //  qr.inc  -  self-contained QR code encoder (byte mode, ECC level L)
 // ----------------------------------------------------------------------------
 //  Used by the download screen: the link being fetched is rendered as a real,
@@ -2825,6 +2942,71 @@ int cmd_banner(const std::string& text) {
     return 0;
 }
 
+#ifdef PS4DL_CONSOLE
+struct ScreenGlyph { char ch; const char* rows[7]; };
+
+const ScreenGlyph kScreenFont[] = {
+    {'P', {"####.", "#...#", "#...#", "####.", "#....", "#....", "#...."}},
+    {'S', {".####", "#....", "#....", ".###.", "....#", "....#", "####."}},
+    {'4', {"...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."}},
+    {'D', {"####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."}},
+    {'L', {"#....", "#....", "#....", "#....", "#....", "#....", "#####"}},
+};
+
+void drawText(SDL_Surface* s, const char* text, int x, int y, int scale, Uint32 color) {
+    for (; *text; ++text, x += 6 * scale) {
+        for (const ScreenGlyph& g : kScreenFont) {
+            if (g.ch != *text) continue;
+            for (int r = 0; r < 7; ++r) {
+                for (int c = 0; c < 5; ++c) {
+                    if (g.rows[r][c] != '#') continue;
+                    SDL_Rect px = {x + c * scale, y + r * scale, scale, scale};
+                    SDL_FillRect(s, &px, color);
+                }
+            }
+        }
+    }
+}
+
+// Returning from main() closes a PS4 app with an error, so wait here instead.
+void idleForever() {
+    for (;;) SDL_Delay(1000);
+}
+
+void run_console_screen() {
+    SDL_SetMainReady();
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        std::printf("SDL_Init failed: %s\n", SDL_GetError());
+        idleForever();
+    }
+
+    SDL_Window* window = SDL_CreateWindow("PS4DL", SDL_WINDOWPOS_UNDEFINED,
+                                          SDL_WINDOWPOS_UNDEFINED, 1920, 1080, 0);
+    if (!window) {
+        std::printf("SDL_CreateWindow failed: %s\n", SDL_GetError());
+        idleForever();
+    }
+
+    for (;;) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {}
+
+        SDL_Surface* screen = SDL_GetWindowSurface(window);
+        if (screen) {
+            SDL_FillRect(screen, nullptr, SDL_MapRGB(screen->format, 9, 13, 26));
+            // "PS4DL" is 29 cells wide and 7 high; this centres it.
+            const int scale = 40;
+            drawText(screen, "PS4DL", (screen->w - 29 * scale) / 2,
+                     (screen->h - 7 * scale) / 2, scale,
+                     SDL_MapRGB(screen->format, 46, 125, 255));
+            SDL_UpdateWindowSurface(window);
+        }
+        SDL_Delay(16);
+    }
+}
+#endif
+
 }  // namespace
 
 // ===========================================================================
@@ -2834,7 +3016,11 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
 
     std::vector<std::string> args(argv + (argc > 0 ? 1 : 0), argv + argc);
+#ifdef PS4DL_CONSOLE
+    if (args.empty()) run_console_screen();   // never returns
+#else
     if (args.empty()) { print_help(); return 0; }
+#endif
 
     const std::string cmd = args[0];
 
