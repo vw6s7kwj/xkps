@@ -4,12 +4,12 @@
 //  Everything is in this one file, in dependency order:
 //      util  -> term -> theme -> font -> net -> pkg -> qr -> ui -> main
 //  No third-party libraries: plain C++11 + pthreads (the transfer runs on a
-//  worker thread while the screen redraws at ~10 fps).
+//  worker thread while the screen redraws at ~10 fps). No <filesystem>
+//  dependency either - a tiny POSIX helper lives below, so it builds with
+//  C++11 / C++14 / C++17 / C++20 toolchains alike.
 //
 //  build:
-//      g++ -std=c++17 -O2 -Wall -Wextra -pthread main.cpp -o ps4dl
-//
-//  IMPORTANT: Builds with C++11 or newer (std::filesystem is not used).
+//      g++ -std=c++11 -O2 -Wall -Wextra -pthread main.cpp -o ps4dl
 //
 //  run:
 //      ./ps4dl get <url|file> [target]        download, live screen
@@ -40,6 +40,7 @@
 #include <iostream>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/ioctl.h>
@@ -47,22 +48,13 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#ifndef PS4DL_CONSOLE
 #include <sys/wait.h>
-#endif
 #include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 #include <csignal>
 #include <mutex>
-
-// PS4 (OpenOrbis targets FreeBSD)
-#if defined(__FreeBSD__) || defined(PS4DL_PS4)
-#define PS4DL_CONSOLE 1
-#define SDL_MAIN_HANDLED
-#include <SDL2/SDL.h>
-#endif
 
 
 // ===================== util.hpp ====================================================
@@ -76,107 +68,183 @@
 
 namespace ps4dl {
 
-// Small POSIX replacement for the parts of std::filesystem used here (C++11).
+
+// ============================================================================
+//  fs  -  minimal POSIX replacement for the few std::filesystem bits this
+//  tool needs. Keeps the single-file build working on older compilers /
+//  C++14 toolchains where <filesystem> is not available.
+// ============================================================================
 namespace fs {
+
+struct error_code {
+    int code = 0;
+    explicit operator bool() const { return code != 0; }
+    void clear() { code = 0; }
+    std::string message() const { return code ? std::strerror(code) : std::string(); }
+};
 
 class path {
 public:
     path() {}
-    path(const std::string& s) : s_(s) {}
-    path(const char* s) : s_(s) {}
-    const std::string& string() const { return s_; }
-    operator const std::string&() const { return s_; }
-    bool empty() const { return s_.empty(); }
+    path(const std::string& s) : p_(s) {}
+    path(const char* s) : p_(s ? s : "") {}
+
+    const std::string& string() const { return p_; }
+    const char* c_str() const { return p_.c_str(); }
+    bool empty() const { return p_.empty(); }
+
+    // same shapes as std::filesystem::path::filename()/extension()/stem():
+    // they return a path, call .string() on it to get text back.
     path filename() const {
-        const size_t p = s_.find_last_of('/');
-        return path(p == std::string::npos ? s_ : s_.substr(p + 1));
+        if (p_.empty()) return path("");
+        size_t end = p_.size();
+        while (end > 1 && p_[end - 1] == '/') --end;
+        const size_t slash = p_.rfind('/', end - 1);
+        if (slash == std::string::npos) return path(p_.substr(0, end));
+        return path(p_.substr(slash + 1, end - slash - 1));
     }
-    path parent_path() const {
-        const size_t p = s_.find_last_of('/');
-        if (p == std::string::npos) return path();
-        return path(p == 0 ? std::string("/") : s_.substr(0, p));
-    }
+
     path extension() const {
-        const std::string n = filename().string();
-        const size_t p = n.find_last_of('.');
-        if (p == std::string::npos || p == 0 || n == "..") return path();
-        return path(n.substr(p));
+        const std::string f = filename().string();
+        const size_t dot = f.rfind('.');
+        if (dot == std::string::npos || dot == 0) return path("");
+        return path(f.substr(dot));
     }
+
     path stem() const {
-        const std::string n = filename().string();
-        return path(n.substr(0, n.size() - extension().string().size()));
+        const std::string f = filename().string();
+        const std::string ext = extension().string();
+        if (ext.empty()) return path(f);
+        return path(f.substr(0, f.size() - ext.size()));
     }
+
+    path parent_path() const {
+        if (p_.empty()) return path();
+        size_t end = p_.size();
+        while (end > 1 && p_[end - 1] == '/') --end;
+        const size_t slash = p_.rfind('/', end - 1);
+        if (slash == std::string::npos) return path();
+        if (slash == 0) return path("/");
+        return path(p_.substr(0, slash));
+    }
+
+    path operator/(const path& other) const {
+        if (other.p_.empty()) return *this;
+        if (other.p_[0] == '/') return other;
+        if (p_.empty()) return other;
+        if (p_[p_.size() - 1] == '/') return path(p_ + other.p_);
+        return path(p_ + "/" + other.p_);
+    }
+    path operator/(const char* other) const { return *this / path(other); }
+
 private:
-    std::string s_;
+    std::string p_;
 };
 
-inline path operator/(const path& a, const path& b) {
-    if (a.empty() || (!b.empty() && b.string()[0] == '/')) return b;
-    const std::string& s = a.string();
-    return path(s[s.size() - 1] == '/' ? s + b.string() : s + "/" + b.string());
-}
-
-inline std::error_code last_error() { return std::error_code(errno, std::generic_category()); }
-
-inline bool exists(const path& p) {
-    struct stat st;
-    return ::stat(p.string().c_str(), &st) == 0;
-}
-inline bool is_regular_file(const path& p, std::error_code&) {
-    struct stat st;
-    return ::stat(p.string().c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-inline bool is_directory(const path& p, std::error_code&) {
-    struct stat st;
-    return ::stat(p.string().c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-inline uint64_t file_size(const path& p) {
-    struct stat st;
-    return ::stat(p.string().c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
-}
-inline path current_path(std::error_code& ec) {
-    char buf[4096];
+inline path current_path(error_code& ec) {
     ec.clear();
-    if (!::getcwd(buf, sizeof(buf))) { ec = last_error(); return path(); }
+    char buf[4096];
+    if (!::getcwd(buf, sizeof(buf))) { ec.code = errno; return path(); }
     return path(buf);
 }
-inline path absolute(const path& p, std::error_code& ec) {
+
+inline path absolute(const path& p, error_code& ec) {
     ec.clear();
-    if (!p.empty() && p.string()[0] == '/') return p;
+    if (p.empty()) return current_path(ec);
+    if (p.string()[0] == '/') return p;
     const path cwd = current_path(ec);
-    return ec ? p : cwd / p;
+    if (ec) return p;
+    return cwd / p;
 }
-inline path absolute(const path& p) { std::error_code ec; return absolute(p, ec); }
-inline path canonical(const path& p, std::error_code& ec) { return absolute(p, ec); }
 
-inline void create_directories(const path& p, std::error_code& ec) {
+inline path absolute(const path& p) {
+    error_code ec;
+    return absolute(p, ec);
+}
+
+inline path canonical(const path& p, error_code& ec) {
     ec.clear();
-    const std::string& s = p.string();
-    for (size_t i = 1; i <= s.size(); ++i) {
-        if (i != s.size() && s[i] != '/') continue;
-        const std::string part = s.substr(0, i);
-        if (::mkdir(part.c_str(), 0777) != 0 && errno != EEXIST) { ec = last_error(); return; }
+    char buf[4096];
+    if (!::realpath(p.c_str(), buf)) { ec.code = errno; return p; }
+    return path(buf);
+}
+
+inline bool exists(const path& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0;
+}
+
+inline bool is_regular_file(const path& p, error_code& ec) {
+    ec.clear();
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0) { ec.code = errno; return false; }
+    return S_ISREG(st.st_mode);
+}
+
+inline bool is_directory(const path& p, error_code& ec) {
+    ec.clear();
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0) { ec.code = errno; return false; }
+    return S_ISDIR(st.st_mode);
+}
+
+inline bool create_directories(const path& p, error_code& ec) {
+    ec.clear();
+    const std::string s = p.string();
+    if (s.empty()) return true;
+    std::string cur;
+    size_t i = 0;
+    if (s[0] == '/') { cur = "/"; i = 1; }
+    while (i <= s.size()) {
+        const size_t j = s.find('/', i);
+        const std::string part = (j == std::string::npos) ? s.substr(i) : s.substr(i, j - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur[cur.size() - 1] != '/') cur += '/';
+            cur += part;
+            struct stat st {};
+            if (::stat(cur.c_str(), &st) != 0) {
+                if (::mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST) {
+                    ec.code = errno;
+                    return false;
+                }
+            } else if (!S_ISDIR(st.st_mode)) {
+                ec.code = ENOTDIR;
+                return false;
+            }
+        }
+        if (j == std::string::npos) break;
+        i = j + 1;
     }
-    if (!is_directory(p, ec)) ec = std::make_error_code(std::errc::not_a_directory);
+    return true;
 }
 
-enum class copy_options { overwrite_existing };
+inline uint64_t file_size(const path& p) {
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0) return 0;
+    return static_cast<uint64_t>(st.st_size);
+}
 
-inline void copy_file(const path& from, const path& to, copy_options, std::error_code& ec) {
+enum class copy_options { none = 0, overwrite_existing = 1 };
+
+inline bool copy_file(const path& from, const path& to, copy_options opt, error_code& ec) {
     ec.clear();
+    if (opt != copy_options::overwrite_existing && exists(to)) { ec.code = EEXIST; return false; }
     std::ifstream in(from.string(), std::ios::binary);
+    if (!in) { ec.code = errno ? errno : ENOENT; return false; }
     std::ofstream out(to.string(), std::ios::binary | std::ios::trunc);
-    if (!in || !out) { ec = std::make_error_code(std::errc::io_error); return; }
-    char buf[65536];
+    if (!out) { ec.code = errno ? errno : EACCES; return false; }
+    std::vector<char> buf(64 * 1024);
     while (in) {
-        in.read(buf, sizeof(buf));
-        out.write(buf, in.gcount());
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = in.gcount();
+        if (n > 0 && !out.write(buf.data(), n)) { ec.code = EIO; return false; }
     }
-    out.flush();
-    if (in.bad() || !out) ec = std::make_error_code(std::errc::io_error);
+    if (!out) { ec.code = EIO; return false; }
+    return true;
 }
 
 }  // namespace fs
+
 
 // --- time -------------------------------------------------------------------
 inline uint64_t now_ms() {
@@ -287,9 +355,9 @@ namespace ps4dl {
 namespace term {
 
 struct Rgb {
-    int r = 255, g = 255, b = 255;
-    Rgb() {}
-    Rgb(int red, int green, int blue) : r(red), g(green), b(blue) {}
+    int r, g, b;
+    Rgb() : r(255), g(255), b(255) {}
+    Rgb(int rr, int gg, int bb) : r(rr), g(gg), b(bb) {}
 };
 
 inline bool supports_color() {
@@ -326,10 +394,8 @@ inline std::string home()        { return "\x1b[H"; }
 inline std::string clear_line()  { return "\x1b[2K"; }
 
 inline int width() {
-#if defined(TIOCGWINSZ) && !defined(PS4DL_CONSOLE)
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
-#endif
     const char* cols = std::getenv("COLUMNS");
     if (cols && *cols) {
         const int v = std::atoi(cols);
@@ -340,10 +406,8 @@ inline int width() {
 
 // Rows available for the screen (0 when the terminal does not report it).
 inline int height() {
-#if defined(TIOCGWINSZ) && !defined(PS4DL_CONSOLE)
     struct winsize ws {};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
-#endif
     const char* rows = std::getenv("LINES");
     if (rows && *rows) {
         const int v = std::atoi(rows);
@@ -456,7 +520,7 @@ term::Rgb Theme::parse_hex(const std::string& s, const term::Rgb& fallback) {
 
 Theme Theme::load(const fs::path& file) {
     Theme t;
-    std::ifstream in(file);
+    std::ifstream in(file.string());
     if (!in) return t;
 
     std::ostringstream ss;
@@ -580,8 +644,6 @@ inline const Glyph& lookup(char c) {
         case '/': return slash; case '+': return plus;  case '!': return bang;
         case '#': return hash;  case '(': return lparen; case ')': return rparen;
         case '_': return under;
-        case '%': { static const Glyph g = {{"##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##"}}; return g; }
-        case '@': { static const Glyph g = {{".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###."}}; return g; }
         default:  return unknown;
     }
 }
@@ -599,7 +661,7 @@ inline std::vector<std::string> render(const std::string& text, bool wide) {
         for (int r = 0; r < kRows; ++r) {
             for (int c = 0; c < kCols; ++c) {
                 const bool on = g.rows[r][c] == '#';
-                out[static_cast<size_t>(r)] += std::string(cell, on ? '#' : '.');
+                out[static_cast<size_t>(r)] += std::string(on ? cell : cell, on ? '#' : '.');
             }
             out[static_cast<size_t>(r)] += std::string(gap * cell, '.');
         }
@@ -858,7 +920,7 @@ DownloadResult transfer_body(int fd,
 
     FILE* f = std::fopen(part.c_str(), resume_from > 0 ? "r+b" : "wb");
     if (!f) { res.err = "cannot open " + part; return res; }
-    if (resume_from > 0 && ::fseeko(f, static_cast<off_t>(resume_from), SEEK_SET) != 0) {
+    if (resume_from > 0 && std::fseek(f, static_cast<long>(resume_from), SEEK_SET) != 0) {
         std::fclose(f);
         res.err = "cannot seek inside " + part;
         return res;
@@ -1055,7 +1117,6 @@ DownloadResult http_get(const std::string& url,
 // ---------------------------------------------------------------------------
 //  HTTPS through curl  (fork + poll so we still get live progress)
 // ---------------------------------------------------------------------------
-#ifndef PS4DL_CONSOLE
 uint64_t curl_probe_total(const std::string& url) {
     const std::string cmd = "curl -sIL --max-time 20 " + shell_quote(url) + " 2>/dev/null";
     FILE* p = ::popen(cmd.c_str(), "r");
@@ -1131,15 +1192,6 @@ DownloadResult curl_download(const std::string& url,
     return res;
 }
 
-#else
-DownloadResult curl_download(const std::string&, const std::string&,
-                             const ProgressFn&, std::atomic<bool>*) {
-    DownloadResult res;
-    res.err = "https:// is not supported on PS4 (use http://)";
-    return res;
-}
-#endif
-
 // ---------------------------------------------------------------------------
 //  file:// and bare local paths
 // ---------------------------------------------------------------------------
@@ -1152,8 +1204,7 @@ DownloadResult local_copy(const std::string& src,
     if (!in) { res.err = "cannot open source file: " + src; return res; }
 
     in.seekg(0, std::ios::end);
-    const auto end_pos = in.tellg();
-    const uint64_t total = (end_pos > 0) ? static_cast<uint64_t>(end_pos) : 0;
+    const auto total = static_cast<uint64_t>(in.tellg());
     in.seekg(0, std::ios::beg);
 
     // Same contract as the network paths: work on "<target>.part" and only
@@ -1394,7 +1445,7 @@ std::string sanitize(const std::string& in) {
 
 // ---------------------------------------------------------------------------
 bool Package::load(const fs::path& file, std::string& err) {
-    in_.open(file, std::ios::binary);
+    in_.open(file.string(), std::ios::binary);
     if (!in_) { err = "cannot open " + file.string(); return false; }
 
     in_.seekg(0, std::ios::end);
@@ -1470,7 +1521,7 @@ bool Package::parse_entries(std::string& err) {
     const uint64_t name_base = static_cast<uint64_t>(hdr_.tableOffset) + table_size;
     size_t name_len = static_cast<size_t>(std::min<uint64_t>(std::max<uint32_t>(hdr_.entryDataSize, 4096),
                                                              64 * 1024));
-    if (name_base >= size_) name_len = 0; else if (name_len > size_ - name_base) name_len = static_cast<size_t>(size_ - name_base);
+    if (name_base + name_len > size_) name_len = static_cast<size_t>(size_ - name_base);
     std::vector<uint8_t> names(name_len > 0 ? name_len : 0);
     if (name_len > 0) read_at(name_base, names.data(), names.size());
 
@@ -1576,7 +1627,7 @@ void print_list(const Package& pkg) {
 }
 
 bool extract_all(const Package& pkg, const fs::path& out_dir, std::string& err) {
-    std::error_code ec;
+    fs::error_code ec;
     fs::create_directories(out_dir, ec);
     if (ec) { err = "cannot create output directory: " + ec.message(); return false; }
 
@@ -1588,7 +1639,7 @@ bool extract_all(const Package& pkg, const fs::path& out_dir, std::string& err) 
         if (fs::path(base).extension().empty()) base += guess_ext(pkg, e);
 
         const fs::path out = out_dir / base;
-        std::ofstream of(out, std::ios::binary);
+        std::ofstream of(out.string(), std::ios::binary);
         if (!of) { std::cerr << "  ! skip (cannot write): " << out.string() << "\n"; continue; }
 
         uint64_t left = e.size;
@@ -1658,16 +1709,14 @@ private:
     Theme theme_;
 };
 
-}  // namespace ps4dl
-
-// ============================================================================
+}  // namespace ps4dl// ============================================================================
 //  qr.inc  -  self-contained QR code encoder (byte mode, ECC level L)
 // ----------------------------------------------------------------------------
 //  Used by the download screen: the link being fetched is rendered as a real,
 //  scannable QR code so the same file can be grabbed from a phone.
 //
 //  Scope: versions 1..10 (up to 271 bytes), error correction level L.
-//  Everything is plain C++17, no libraries. The output matrix matches what a
+//  Everything is plain C++11, no libraries. The output matrix matches what a
 //  standard encoder produces (same mask selection rules from ISO/IEC 18004).
 // ============================================================================
 namespace ps4dl {
@@ -1925,7 +1974,7 @@ inline unsigned version_bits(int version) {
 inline void write_format(Canvas& c, int mask) {
     const int n = c.size;
     // ECC level L is 0b01 -> data = (01 << 3) | mask
-    unsigned data = (0b01u << 3) | static_cast<unsigned>(mask);
+    unsigned data = (0x01u << 3) | static_cast<unsigned>(mask);
     unsigned v = data;
     for (int i = 0; i < 10; ++i) v = (v << 1) ^ ((v >> 9) & 1 ? 0x537 : 0);
     const unsigned bits = ((data << 10) | v) ^ 0x5412;
@@ -2008,7 +2057,7 @@ inline int penalty(const Canvas& c) {
     int dark = 0;
     for (int i = 0; i < n * n; ++i) dark += c.dark[static_cast<size_t>(i)] ? 1 : 0;
     const double ratio = 100.0 * static_cast<double>(dark) / static_cast<double>(n * n);
-    const int k = static_cast<int>((ratio > 50.0 ? ratio - 50.0 : 50.0 - ratio) / 5.0);
+    const int k = static_cast<int>(std::fabs(ratio - 50.0) / 5.0);
     score += 10 * k;
 
     return score;
@@ -2043,7 +2092,7 @@ inline Matrix encode(const std::string& text) {
 
     // --- bit stream ---------------------------------------------------------
     Bits bits;
-    bits.push(0b0100, 4);                                    // byte mode
+    bits.push(0x4, 4);                                       // byte mode
     bits.push(static_cast<unsigned>(text.size()), version <= 9 ? 8 : 16);
     for (unsigned char ch : text) bits.push(ch, 8);
 
@@ -2636,7 +2685,7 @@ void on_signal(int) { g_cancel.store(true); }
 //  asset discovery: env var -> next to the binary -> current directory
 // ---------------------------------------------------------------------------
 fs::path find_assets(const char* argv0) {
-    std::error_code ec;
+    fs::error_code ec;
     std::vector<fs::path> candidates;
 
     const char* env = std::getenv("PS4DL_ASSETS");
@@ -2882,7 +2931,7 @@ int cmd_art(const std::string& dir) {
         return 2;
     }
 
-    std::error_code ec;
+    fs::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) { std::cerr << "cannot create " << dir << ": " << ec.message() << "\n"; return 2; }
 
@@ -2944,182 +2993,6 @@ int cmd_banner(const std::string& text) {
     return 0;
 }
 
-#ifdef PS4DL_CONSOLE
-struct PhoneState { std::mutex m; Progress p; std::string status = "Ready"; bool busy = false; };
-PhoneState g_phone;
-
-void fill(SDL_Surface* s, int x, int y, int w, int h, int r, int g, int b) {
-    SDL_Rect q = {x, y, w, h};
-    SDL_FillRect(s, &q, SDL_MapRGB(s->format, r, g, b));
-}
-void text(SDL_Surface* s, const std::string& t, int x, int y, int k) {
-    const std::vector<std::string> rows = font5x7::render(t, false);
-    for (size_t r = 0; r < rows.size(); ++r)
-        for (size_t c = 0; c < rows[r].size(); ++c)
-            if (rows[r][c] == '#') fill(s, x + static_cast<int>(c) * k, y + static_cast<int>(r) * k, k, k, 255, 255, 255);
-}
-void panel(SDL_Surface* s, int x, int y, int w, int h) {
-    fill(s, x, y, w, h, 0, 170, 255);
-    fill(s, x + 5, y + 5, w - 10, h - 10, 5, 25, 75);
-}
-
-std::string local_ip() {
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return "";
-    sockaddr_in to = {};
-    to.sin_family = AF_INET;
-    to.sin_port = htons(53);
-    to.sin_addr.s_addr = inet_addr("8.8.8.8");
-    std::string ip;
-    sockaddr_in me = {};
-    socklen_t len = sizeof(me);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0 &&
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&me), &len) == 0)
-        ip = inet_ntoa(me.sin_addr);
-    ::close(fd);
-    return ip;
-}
-
-std::string url_decode(const std::string& in) {
-    std::string out;
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '%' && i + 2 < in.size()) {
-            out += static_cast<char>(std::strtol(in.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else out += in[i] == '+' ? ' ' : in[i];
-    }
-    return out;
-}
-
-void start_download(const std::string& url) {
-    {
-        std::lock_guard<std::mutex> lock(g_phone.m);
-        if (g_phone.busy) return;
-        g_phone.busy = true;
-        g_phone.status = "Downloading...";
-        g_phone.p = Progress();
-    }
-    std::thread([url] {
-        const DownloadResult r = download(url, "/data/" + name_from_url(url), [](const Progress& p) {
-            std::lock_guard<std::mutex> lock(g_phone.m);
-            g_phone.p = p;
-        }, &g_cancel);
-        std::lock_guard<std::mutex> lock(g_phone.m);
-        g_phone.busy = false;
-        g_phone.status = r.ok ? "Complete" : "Failed";
-        if (r.ok) g_phone.p.done = g_phone.p.total = r.bytes;
-        g_phone.p.speed = 0;
-    }).detach();
-}
-
-// Small web page for the phone: paste a link, tap Get.
-void serve_phone() {
-    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) return;
-    const int yes = 1;
-    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in a = {};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(8130);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (::bind(srv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(srv, 4) != 0) {
-        ::close(srv);
-        return;
-    }
-    for (;;) {
-        const int fd = ::accept(srv, nullptr, nullptr);
-        if (fd < 0) { sleep_ms(100); continue; }
-        timeval tv = {};
-        tv.tv_sec = 5;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        std::string req;
-        char buf[2048];
-        while (req.find("\r\n") == std::string::npos && req.size() < 16384) {
-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, static_cast<size_t>(n));
-        }
-        const size_t q = req.find("GET /get?u="), end = req.find(" HTTP/");
-        if (q == 0 && end != std::string::npos) start_download(url_decode(req.substr(11, end - 11)));
-        const std::string page =
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-            "<meta name=viewport content='width=device-width'><h2>PS4DL</h2>"
-            "<form action=/get><input name=u placeholder='http://...' style='width:90%'>"
-            "<p><button>Get</button></form>";
-        ::send(fd, page.data(), page.size(), 0);
-        ::close(fd);
-    }
-}
-
-void run_console_screen() {
-    std::signal(SIGPIPE, SIG_IGN);
-    SDL_SetMainReady();
-    SDL_Window* window = nullptr;
-    if (SDL_Init(SDL_INIT_VIDEO) == 0)
-        window = SDL_CreateWindow("PS4DL", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920, 1080, 0);
-    SDL_Surface* screen = window ? SDL_GetWindowSurface(window) : nullptr;
-    if (!screen) for (;;) sleep_ms(1000);   // never exit a PS4 app from main
-
-    SDL_Surface* bg = nullptr;
-    if (SDL_Surface* raw = SDL_LoadBMP("/app0/assets/background.bmp")) {
-        bg = SDL_ConvertSurface(raw, screen->format, 0);
-        SDL_FreeSurface(raw);
-    }
-    const std::string ip = local_ip();
-    const std::string address = ip.empty() ? "" : "http://" + ip + ":8130";
-    const qr::Matrix code = address.empty() ? qr::Matrix() : qr::encode(address);
-    std::thread(serve_phone).detach();
-
-    for (;;) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {}
-        Progress p;
-        std::string status;
-        {
-            std::lock_guard<std::mutex> lock(g_phone.m);
-            p = g_phone.p;
-            status = g_phone.status;
-        }
-        if (bg) SDL_BlitScaled(bg, nullptr, screen, nullptr);
-        else fill(screen, 0, 0, 1920, 1080, 10, 60, 160);
-
-        panel(screen, 1465, 38, 210, 72);  text(screen, "SETTINGS", 1490, 60, 4);
-        panel(screen, 1695, 38, 185, 72);  text(screen, "HOME", 1740, 60, 4);
-
-        panel(screen, 42, 340, 265, 265);
-        fill(screen, 62, 360, 225, 225, 255, 255, 255);
-        if (code.size > 0) {
-            const int cell = 215 / (code.size + 2);
-            const int off = (225 - code.size * cell) / 2;
-            for (int y = 0; y < code.size; ++y)
-                for (int x = 0; x < code.size; ++x)
-                    if (code.at(x, y)) fill(screen, 62 + off + x * cell, 360 + off + y * cell, cell, cell, 0, 0, 0);
-        }
-        text(screen, address.empty() ? "NO NETWORK" : address, 42, 625, 4);
-
-        panel(screen, 332, 362, 795, 235);
-        fill(screen, 405, 390, 16, 30, 255, 255, 255);     // download arrow
-        for (int i = 0; i < 20; ++i) fill(screen, 393 + i, 420 + i, 40 - 2 * i, 1, 255, 255, 255);
-        fill(screen, 390, 446, 46, 7, 255, 255, 255);
-        text(screen, status, 490, 400, 7);
-
-        const double part = p.total ? std::min(1.0, static_cast<double>(p.done) / p.total) : 0.0;
-        fill(screen, 360, 475, 590, 40, 0, 120, 210);
-        fill(screen, 364, 479, 582, 32, 5, 20, 60);
-        fill(screen, 364, 479, static_cast<int>(582 * part), 32, 40, 220, 255);
-        text(screen, std::to_string(static_cast<int>(part * 100)) + "%", 980, 474, 6);
-        text(screen, human_size(p.done) + " / " + (p.total ? human_size(p.total) : std::string("--")), 365, 545, 4);
-        text(screen, "SPEED: " + human_size(static_cast<uint64_t>(p.speed)) + "/s", 815, 545, 3);
-
-        panel(screen, 40, 965, 1840, 90);
-        text(screen, "@PlayStationps4as", 655, 988, 6);
-
-        SDL_UpdateWindowSurface(window);
-        SDL_Delay(100);
-    }
-}
-#endif
-
 }  // namespace
 
 // ===========================================================================
@@ -3129,11 +3002,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
 
     std::vector<std::string> args(argv + (argc > 0 ? 1 : 0), argv + argc);
-#ifdef PS4DL_CONSOLE
-    if (args.empty()) run_console_screen();   // never returns
-#else
     if (args.empty()) { print_help(); return 0; }
-#endif
 
     const std::string cmd = args[0];
 
