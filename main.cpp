@@ -1593,7 +1593,9 @@ static void install(const std::string& url) {
     mkdir("/data/pkg", 0777);
     const std::string file = "/data/pkg/" + name + ".pkg", part = file + ".part";
     stage("download start");
-    if (!downloadParallel(safe, size, part)) return;
+    (void)&downloadParallel;   // موقوف مؤقتًا: ينهار على الجهاز
+    stage("single download");
+    if (!downloadFile(safe, size, part)) return;
     remove(file.c_str());
     if (rename(part.c_str(), file.c_str())) { say("تعذر حفظ الملف", "FAILED: rename"); return; }
     if (FILE* f = fopen("/data/xkps_history.txt", "a")) { fprintf(f, "%s\n", id); fclose(f); }
