@@ -908,7 +908,16 @@ struct PkgStream {
     std::atomic<bool> stop{false};
     std::atomic<bool> failed{false};
     std::atomic<int> windowLimit{XK_WINDOW};
-    std::vector<std::thread> workers;
+    std::vector<pthread_t> workers;
+
+    // خيوط التنزيل تحتاج مكدّس كبير: HTTPS (SSL) ينهار بالمكدّس الافتراضي الصغير
+    struct WorkerArg { PkgStream* self; int id; };
+    static void* workerEntry(void* p) {
+        std::unique_ptr<WorkerArg> a(static_cast<WorkerArg*>(p));
+        try { a->self->work(a->id); }
+        catch (...) { a->self->failed = true; a->self->stop = true; a->self->cv.notify_all(); }
+        return nullptr;
+    }
 
     unsigned long long count() const { return total ? (total + XK_CHUNK - 1) / XK_CHUNK : 0; }
 
@@ -938,16 +947,23 @@ struct PkgStream {
         int active = gConns.load();
         if (active > n) active = n;
         windowLimit = std::min(XK_WINDOW, std::max(8, active * 2));
-        for (int i = 0; i < n; i++) workers.emplace_back([this, i] {
-            try { work(i); }
-            catch (...) { failed = true; stop = true; cv.notify_all(); }
-        });
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 512 * 1024);
+        for (int i = 0; i < n; i++) {
+            pthread_t t;
+            WorkerArg* a = new WorkerArg{this, i};
+            if (pthread_create(&t, &attr, workerEntry, a)) { delete a; break; }
+            workers.push_back(t);
+        }
+        pthread_attr_destroy(&attr);
+        if (workers.empty()) failed = true;
     }
 
     void stopAll() {
         stop = true;
         cv.notify_all();
-        for (auto& t : workers) if (t.joinable()) t.join();
+        for (pthread_t t : workers) pthread_join(t, nullptr);
         workers.clear();
         std::lock_guard<std::mutex> l(mtx);
         ready.clear();
@@ -955,7 +971,12 @@ struct PkgStream {
     }
 
     void work(int id) {
-        int tmpl = createTemplateRaw();
+        int tmpl = -1;
+        {   // إنشاء القوالب واحدًا واحدًا وليس من كل الخيوط بنفس اللحظة
+            static std::mutex tmplLock;
+            std::lock_guard<std::mutex> l(tmplLock);
+            tmpl = createTemplateRaw();
+        }
         WorkerConn net;
         int rounds = 0;
         try { workLoop(id, tmpl, net, rounds); }
@@ -1467,7 +1488,7 @@ static bool downloadParallel(const std::string& url, unsigned long long size, co
         else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
         else if (cmd == 3) { cancel = true; break; }
         if (gPaused) { usleep(200 * 1000); continue; }
-        if (!running) { ps.start(url, size, done / XK_CHUNK); running = true; }
+        if (!running) { ps.start(url, size, done / XK_CHUNK); running = true; stage("workers started"); }
         unsigned long long idx = done / XK_CHUNK;
         std::shared_ptr<std::vector<unsigned char>> buf;
         {
