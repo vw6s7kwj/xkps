@@ -1878,7 +1878,7 @@ inline int penalty(const Canvas& c) {
     int dark = 0;
     for (int i = 0; i < n * n; ++i) dark += c.dark[static_cast<size_t>(i)] ? 1 : 0;
     const double ratio = 100.0 * static_cast<double>(dark) / static_cast<double>(n * n);
-    const int k = static_cast<int>(std::abs(ratio - 50.0) / 5.0);
+    const int k = static_cast<int>((ratio > 50.0 ? ratio - 50.0 : 50.0 - ratio) / 5.0);
     score += 10 * k;
 
     return score;
