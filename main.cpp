@@ -697,9 +697,12 @@ static int makeHttpTemplate() {
         symbol(http, "sceHttpGetAllResponseHeaders", pAllHeaders);
         symbol(http, "sceHttpDeleteTemplate", pDelTemplate);
 
-        int mem = pool("xkps", 1024 * 1024, 0);
-        int ctx = sslInit(512 * 1024);
-        int lib = init(mem, ctx, 1024 * 1024);
+        // مسبح الشبكة يكبر بعدد الاتصالات (32 اتصال يحتاج أكثر من 1MB وإلا يفشل الاتصال)
+        int mem = -1, ctx = -1, lib = -1;
+        for (int mb = 16; mb >= 1; mb /= 2) { mem = pool("xkps", mb * 1024 * 1024, 0); if (mem >= 0) break; }
+        for (int mb = 4; mb >= 1; mb /= 2) { ctx = sslInit((size_t)mb * 1024 * 1024); if (ctx >= 0) break; }
+        if (mem >= 0 && ctx >= 0)
+            for (int mb = 8; mb >= 1; mb /= 2) { lib = init(mem, ctx, (size_t)mb * 1024 * 1024); if (lib >= 0) break; }
         if (mem < 0 || ctx < 0 || lib < 0) return -1;
         hLib = lib;
     }
@@ -819,8 +822,79 @@ static std::string request(const std::string& url, int method, long long* size,
 
 // ===== تحميل متوازٍ بعدة اتصالات (Range) + بثّ محلي عبر 127.0.0.1 إلى خدمة BGFT =====
 static const unsigned long long XK_CHUNK = 4ull << 20;    // 4MB لكل قطعة
-static const int XK_CONNS = 4;                            // 4 اتصالات متوازية
-static const unsigned long long XK_WINDOW = 4;            // نافذة القراءة المسبقة (~20MB)
+static const int XK_CONNS = 32;                           // أقصى عدد اتصالات متوازية (اتصال دائم لكل عامل)
+static const int XK_CONNS_START = 8;                      // نبدأ هادئين ثم نزيد تدريجيًا عند الاستقرار
+static const int XK_CONNS_MIN = 4;                        // أقل عدد عند تدهور الشبكة
+static const int XK_WINDOW = 32;                          // نافذة القراءة المسبقة (قطع) — لازم ≥ عدد الاتصالات
+static const int XK_TRY = 10;                             // محاولات لكل قطعة
+
+// عدد الاتصالات الفعلي: يقل تلقائيًا إذا رفض السيرفر الازدحام، ويرجع يرتفع لما تستقر الشبكة
+static std::atomic<int> gConns(XK_CONNS_START);
+static std::atomic<int> gErrStreak(0);   // أخطاء متتالية عامة: تُستخدم لتخفيف التوازي فورًا
+static std::atomic<long long> gShrinkAt(0);   // آخر مرة خفّضنا التوازي (ms) — فترة تهدئة قبل الزيادة
+static std::atomic<int> gGoodChunks(0);       // قطع ناجحة متتالية عالميًا لرفع التوازي تدريجيًا
+
+// اتصال دائم لكل عامل: نفس الاتصال يخدم كل القطع (keep-alive)
+// بدل فتح اتصال جديد لكل قطعة — هذا كان يخنق السرعة ويسبب أخطاء الاتصال
+struct WorkerConn {
+    int c = -1, q = -1, code = 0;
+    void closeReq() { if (q >= 0 && hDelReq) hDelReq(q); q = -1; }
+    void close() { closeReq(); if (c >= 0 && hDelConn) hDelConn(c); c = -1; }
+
+    // يجلب [off, off+len) داخل out. يعيد true إذا وصلت القطعة كاملة.
+    // عند الانقطاع يُخرج gotOut بعدد البايتات التي وصلت فعلًا (نُكمل منها بدل إعادة الجلب من الصفر).
+    bool fetch(const std::string& url, int tmpl, unsigned long long off, size_t len,
+               unsigned char* out, int& failCode, size_t& gotOut) {
+        failCode = 0; gotOut = 0;
+        for (int fresh = 0; fresh < 2; fresh++) {
+            bool reused = (c >= 0);   // اتصال قديم معاد استخدامه؟ لو فشل نجرّب اتصالًا جديدًا فورًا
+            if (c < 0) {
+                c = hConn(tmpl, url.c_str(), 0);
+                if (c < 0) { failCode = c; c = -1; return false; }
+            }
+            if (q < 0) q = hReq(c, 0, url.c_str(), 0);
+            if (q < 0) { failCode = q; q = -1; close(); if (!reused) return false; continue; }
+            std::string range = "bytes=" + std::to_string(off) + "-" +
+                                std::to_string(off + (unsigned long long)len - 1);
+            hHeader(q, "Range", range.c_str(), 0);
+            hHeader(q, "Accept-Encoding", "identity", 0);
+            hHeader(q, "User-Agent", XK_UA, 0);
+            hHeader(q, "Accept", "*/*", 0);
+            int ret = hSend(q, nullptr, 0);
+            code = 0;
+            if (ret < 0) { failCode = ret; close(); if (!reused) return false; continue; }
+            if (hStatus(q, &code) < 0) { failCode = -2; close(); if (!reused) return false; continue; }
+            if (code != 206 && !(code == 200 && off == 0)) {
+                failCode = code;
+                close();
+                return false;   // السيرفر رفض الطلب: اتصال جديد لن يغيّر شيئًا الآن
+            }
+            // نتأكد أن طول الجسم المعلن يطابق طلبنا قبل إعادة استخدام الاتصال
+            long long clen = -1;
+            int kind = -1;
+            uint64_t declared = 0;
+            if (hLength && hLength(q, &kind, &declared) >= 0) clen = (long long)declared;
+            size_t got = 0;
+            while (got < len) {
+                int n = hRead(q, out + got, (uint32_t)(len - got));
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            if (got == len) {
+                if (code == 206 && kind != 0) { close(); return true; }   // الطول غير معروف: لا نعيد استخدامه
+                if (code == 206 && clen == (long long)len) closeReq();     // الجسم مطابق تمامًا: نعيد استخدام نفس الاتصال
+                else close();                                               // 200 أو طول مختلف: نغلقه
+                return true;
+            }
+            failCode = got ? -3 : -4;
+            gotOut = got;                       // ما وصل قبل الانقطاع محفوظ في out
+            close();                            // انقطع في النص
+            if (!got && reused) continue;       // اتصال قديم ميت (keep-alive انتهى): اتصال جديد فورًا
+            return false;
+        }
+        return false;
+    }
+};
 
 struct PkgStream {
     std::string url;
@@ -833,20 +907,39 @@ struct PkgStream {
     std::atomic<unsigned long long> readChunk{0};
     std::atomic<bool> stop{false};
     std::atomic<bool> failed{false};
+    std::atomic<int> windowLimit{XK_WINDOW};
     std::vector<std::thread> workers;
 
     unsigned long long count() const { return total ? (total + XK_CHUNK - 1) / XK_CHUNK : 0; }
+
+    // نخفف التوازي خطوة واحدة (مع فترة تهدئة حتى لا ننزل للقاع بسبب خطأ عابر)
+    void throttleDown() {
+        long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        long long last = gShrinkAt.load();
+        if (nowMs - last < 1200) return;
+        if (!gShrinkAt.compare_exchange_strong(last, nowMs)) return;
+        int cc = gConns.load();
+        if (cc > XK_CONNS_MIN) gConns.store(std::max(XK_CONNS_MIN, cc / 2));
+        int w = windowLimit.load();
+        if (w > 6) windowLimit.store(std::max(6, w / 2));
+        cv.notify_all();
+    }
 
     void start(const std::string& u, unsigned long long size, unsigned long long first = 0) {
         url = u; total = size;
         stop = false; failed = false;
         nextFetch = first; readChunk = first;
+        windowLimit = XK_WINDOW;
         { std::lock_guard<std::mutex> l(mtx); ready.clear(); inflight.clear(); }
-        int n = XK_CONNS;
+        int n = XK_CONNS;                      // نولّد العمال كلهم، والبوابة gConns تحدّد كم واحد يعمل
         if (count() < (unsigned long long)n) n = (int)count();
         if (n < 1) n = 1;
-        for (int i = 0; i < n; i++) workers.emplace_back([this] {
-            try { work(); }
+        int active = gConns.load();
+        if (active > n) active = n;
+        windowLimit = std::min(XK_WINDOW, std::max(8, active * 2));
+        for (int i = 0; i < n; i++) workers.emplace_back([this, i] {
+            try { work(i); }
             catch (...) { failed = true; stop = true; cv.notify_all(); }
         });
     }
@@ -861,15 +954,35 @@ struct PkgStream {
         inflight.clear();
     }
 
-    void work() {
+    void work(int id) {
         int tmpl = createTemplateRaw();
+        WorkerConn net;
+        int rounds = 0;
+        try { workLoop(id, tmpl, net, rounds); }
+        catch (...) { throttleDown(); cv.notify_all(); }
+        net.close();
+        if (tmpl >= 0 && pDelTemplate) pDelTemplate(tmpl);
+    }
+
+    void workLoop(int id, int tmpl, WorkerConn& net, int& rounds) {
         while (!stop) {
+            // خفّضنا عدد الاتصالات أثناء التنزيل (السيرفر رفض الازدحام): العامل الزائد ينتظر
+            if (id >= gConns.load()) {
+                net.close();   // نحرّر مكان الاتصال للسيرفر
+                {
+                    std::unique_lock<std::mutex> l(mtx);
+                    cv.wait_for(l, std::chrono::milliseconds(120), [this, id] {
+                        return stop.load() || id < gConns.load();
+                    });
+                }
+                continue;
+            }
             unsigned long long idx = nextFetch.load();
             if (idx >= count()) break;
-            if (idx > readChunk.load() + XK_WINDOW) {
+            if (idx > readChunk.load() + (unsigned long long)windowLimit.load()) {
                 std::unique_lock<std::mutex> l(mtx);
-                cv.wait_for(l, std::chrono::milliseconds(200), [this, idx] {
-                    return stop.load() || idx <= readChunk.load() + XK_WINDOW;
+                cv.wait_for(l, std::chrono::milliseconds(120), [this, idx] {
+                    return stop.load() || idx <= readChunk.load() + (unsigned long long)windowLimit.load();
                 });
                 continue;
             }
@@ -877,21 +990,76 @@ struct PkgStream {
             { std::lock_guard<std::mutex> l(mtx); inflight.insert(idx); }
             unsigned long long off = idx * XK_CHUNK;
             unsigned long long len = total - off < XK_CHUNK ? total - off : XK_CHUNK;
-            auto buf = std::make_shared<std::vector<unsigned char>>((size_t)len);
+            std::shared_ptr<std::vector<unsigned char>> buf;
+            try { buf = std::make_shared<std::vector<unsigned char>>((size_t)len); }
+            catch (...) {
+                // نفاد الذاكرة: نخفف التوازي ونعيد القطعة للطابور بدل ما يعلّق التنزيل
+                throttleDown();
+                {
+                    std::lock_guard<std::mutex> l(mtx);
+                    inflight.erase(idx);
+                }
+                unsigned long long cur = nextFetch.load();
+                while (cur > idx && !nextFetch.compare_exchange_weak(cur, idx)) {}
+                cv.notify_all();
+                std::unique_lock<std::mutex> l(mtx);
+                cv.wait_for(l, std::chrono::milliseconds(500), [this] { return stop.load(); });
+                continue;
+            }
             bool ok = false;
-            for (int attempt = 0; attempt < 3 && !stop; attempt++) {
-                long long gotLen = -1;
+            size_t gotTotal = 0;
+            int lastCode = 0;
+            for (int attempt = 0; attempt < XK_TRY && !stop; attempt++) {
                 size_t got = 0;
-                std::string e;
-                int code = httpRequestEx(url, tmpl, 0, buf->data(), (size_t)len, off, &gotLen, &got, nullptr, &e);
-                if ((code == 206 || (code == 200 && off == 0)) && got == (size_t)len) { ok = true; break; }
-                usleep(300 * 1000);
+                if (net.fetch(url, tmpl, off + gotTotal, (size_t)len - gotTotal,
+                              buf->data() + gotTotal, lastCode, got)) { ok = true; break; }
+                gotTotal += got;
+                if (gotTotal >= (size_t)len) { ok = true; break; }
+                if (got >= 16384) {   // وصل جزء من القطعة: نكمل فورًا من نفس المكان بلا انتظار
+                    attempt--;
+                    continue;
+                }
+                // أول فشل: نخفف التوازي مباشرة؛ وبعدها كل 4 أخطاء متتالية خطوة أخرى
+                if (attempt == 0) throttleDown();
+                else if (gErrStreak.fetch_add(1) + 1 >= 4) { gErrStreak.store(0); throttleDown(); }
+                // انتظار متزايد (200ms → 3.2s) بدل إعادة المحاولة فورًا
+                int wait = 200 << (attempt < 4 ? attempt : 4);
+                for (int w = 0; w < wait && !stop; w += 100) usleep(100 * 1000);
+                cv.notify_all();
             }
             if (!ok) {
+                net.close();
+                throttleDown();
+                // انقطاع شبكة/تعذر اتصال (وليس رفضًا من السيرفر): نعيد القطعة للطابور بدل إسقاط التنزيل
+                if (lastCode <= 0 && rounds < 40) {
+                    rounds++;
+                    {
+                        std::lock_guard<std::mutex> l(mtx);
+                        inflight.erase(idx);
+                    }
+                    unsigned long long cur = nextFetch.load();
+                    while (cur > idx && !nextFetch.compare_exchange_weak(cur, idx)) {}
+                    cv.notify_all();
+                    continue;
+                }
                 failed = true;
                 stop = true;
                 cv.notify_all();
                 break;
+            }
+            rounds = 0;
+            gErrStreak.store(0);
+            if (gGoodChunks.fetch_add(1) + 1 >= 8) {
+                gGoodChunks.store(0);
+                long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                // نرفع التوازي فقط بعد هدوء (1.5 ثانية بلا أخطاء) حتى لا ندخل في دوامة رفض
+                if (nowMs - gShrinkAt.load() > 1000) {
+                    int w = windowLimit.load();
+                    if (w < XK_WINDOW) windowLimit.store(w + 1);
+                    int cc = gConns.load();
+                    if (cc < XK_CONNS) { gConns.store(std::min(XK_CONNS, cc + 2)); cv.notify_all(); }
+                }
             }
             {
                 std::lock_guard<std::mutex> l(mtx);
@@ -900,7 +1068,6 @@ struct PkgStream {
             }
             cv.notify_all();
         }
-        if (tmpl >= 0 && pDelTemplate) pDelTemplate(tmpl);
     }
 };
 
@@ -1294,7 +1461,7 @@ static bool downloadParallel(const std::string& url, unsigned long long size, co
     int fails = 0;
     unsigned long long mark = done;
     auto since = std::chrono::steady_clock::now();
-    while (done < size && fails < 3) {
+    while (done < size && fails < 8) {
         int cmd = gCmd.exchange(0);
         if (cmd == 1) { gPaused = true; gSpeed = 0; if (running) { ps.stopAll(); running = false; } say("متوقف مؤقتًا", "paused"); }
         else if (cmd == 2) { gPaused = false; say("تم الاستئناف", "resumed"); }
@@ -1305,12 +1472,12 @@ static bool downloadParallel(const std::string& url, unsigned long long size, co
         std::shared_ptr<std::vector<unsigned char>> buf;
         {
             std::unique_lock<std::mutex> l(ps.mtx);
-            ps.cv.wait_for(l, std::chrono::milliseconds(200), [&] { return ps.ready.count(idx) || ps.failed.load(); });
+            ps.cv.wait_for(l, std::chrono::milliseconds(50), [&] { return ps.ready.count(idx) || ps.failed.load(); });
             auto it = ps.ready.find(idx);
             if (it != ps.ready.end()) { buf = it->second; ps.ready.erase(it); }
         }
         if (!buf) {
-            if (ps.failed) { ps.stopAll(); running = false; fails++; stage("retry"); sleep(3); }
+            if (ps.failed) { ps.stopAll(); running = false; fails++; stage("retry"); sleep(fails > 3 ? 3 : 1); }
             continue;
         }
         size_t from = (size_t)(done - idx * XK_CHUNK);
