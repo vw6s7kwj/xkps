@@ -580,6 +580,8 @@ inline const Glyph& lookup(char c) {
         case '/': return slash; case '+': return plus;  case '!': return bang;
         case '#': return hash;  case '(': return lparen; case ')': return rparen;
         case '_': return under;
+        case '%': { static const Glyph g = {{"##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##"}}; return g; }
+        case '@': { static const Glyph g = {{".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###."}}; return g; }
         default:  return unknown;
     }
 }
@@ -2943,66 +2945,177 @@ int cmd_banner(const std::string& text) {
 }
 
 #ifdef PS4DL_CONSOLE
-struct ScreenGlyph { char ch; const char* rows[7]; };
+struct PhoneState { std::mutex m; Progress p; std::string status = "Ready"; bool busy = false; };
+PhoneState g_phone;
 
-const ScreenGlyph kScreenFont[] = {
-    {'P', {"####.", "#...#", "#...#", "####.", "#....", "#....", "#...."}},
-    {'S', {".####", "#....", "#....", ".###.", "....#", "....#", "####."}},
-    {'4', {"...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."}},
-    {'D', {"####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."}},
-    {'L', {"#....", "#....", "#....", "#....", "#....", "#....", "#####"}},
-};
-
-void drawText(SDL_Surface* s, const char* text, int x, int y, int scale, Uint32 color) {
-    for (; *text; ++text, x += 6 * scale) {
-        for (const ScreenGlyph& g : kScreenFont) {
-            if (g.ch != *text) continue;
-            for (int r = 0; r < 7; ++r) {
-                for (int c = 0; c < 5; ++c) {
-                    if (g.rows[r][c] != '#') continue;
-                    SDL_Rect px = {x + c * scale, y + r * scale, scale, scale};
-                    SDL_FillRect(s, &px, color);
-                }
-            }
-        }
-    }
+void fill(SDL_Surface* s, int x, int y, int w, int h, int r, int g, int b) {
+    SDL_Rect q = {x, y, w, h};
+    SDL_FillRect(s, &q, SDL_MapRGB(s->format, r, g, b));
+}
+void text(SDL_Surface* s, const std::string& t, int x, int y, int k) {
+    const std::vector<std::string> rows = font5x7::render(t, false);
+    for (size_t r = 0; r < rows.size(); ++r)
+        for (size_t c = 0; c < rows[r].size(); ++c)
+            if (rows[r][c] == '#') fill(s, x + static_cast<int>(c) * k, y + static_cast<int>(r) * k, k, k, 255, 255, 255);
+}
+void panel(SDL_Surface* s, int x, int y, int w, int h) {
+    fill(s, x, y, w, h, 0, 170, 255);
+    fill(s, x + 5, y + 5, w - 10, h - 10, 5, 25, 75);
 }
 
-// Returning from main() closes a PS4 app with an error, so wait here instead.
-void idleForever() {
-    for (;;) SDL_Delay(1000);
+std::string local_ip() {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return "";
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(53);
+    to.sin_addr.s_addr = inet_addr("8.8.8.8");
+    std::string ip;
+    sockaddr_in me = {};
+    socklen_t len = sizeof(me);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0 &&
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&me), &len) == 0)
+        ip = inet_ntoa(me.sin_addr);
+    ::close(fd);
+    return ip;
+}
+
+std::string url_decode(const std::string& in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            out += static_cast<char>(std::strtol(in.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else out += in[i] == '+' ? ' ' : in[i];
+    }
+    return out;
+}
+
+void start_download(const std::string& url) {
+    {
+        std::lock_guard<std::mutex> lock(g_phone.m);
+        if (g_phone.busy) return;
+        g_phone.busy = true;
+        g_phone.status = "Downloading...";
+        g_phone.p = Progress();
+    }
+    std::thread([url] {
+        const DownloadResult r = download(url, "/data/" + name_from_url(url), [](const Progress& p) {
+            std::lock_guard<std::mutex> lock(g_phone.m);
+            g_phone.p = p;
+        }, &g_cancel);
+        std::lock_guard<std::mutex> lock(g_phone.m);
+        g_phone.busy = false;
+        g_phone.status = r.ok ? "Complete" : "Failed";
+        if (r.ok) g_phone.p.done = g_phone.p.total = r.bytes;
+        g_phone.p.speed = 0;
+    }).detach();
+}
+
+// Small web page for the phone: paste a link, tap Get.
+void serve_phone() {
+    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return;
+    const int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8130);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (::bind(srv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(srv, 4) != 0) {
+        ::close(srv);
+        return;
+    }
+    for (;;) {
+        const int fd = ::accept(srv, nullptr, nullptr);
+        if (fd < 0) { sleep_ms(100); continue; }
+        timeval tv = {};
+        tv.tv_sec = 5;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string req;
+        char buf[2048];
+        while (req.find("\r\n") == std::string::npos && req.size() < 16384) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+        }
+        const size_t q = req.find("GET /get?u="), end = req.find(" HTTP/");
+        if (q == 0 && end != std::string::npos) start_download(url_decode(req.substr(11, end - 11)));
+        const std::string page =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+            "<meta name=viewport content='width=device-width'><h2>PS4DL</h2>"
+            "<form action=/get><input name=u placeholder='http://...' style='width:90%'>"
+            "<p><button>Get</button></form>";
+        ::send(fd, page.data(), page.size(), 0);
+        ::close(fd);
+    }
 }
 
 void run_console_screen() {
+    std::signal(SIGPIPE, SIG_IGN);
     SDL_SetMainReady();
+    SDL_Window* window = nullptr;
+    if (SDL_Init(SDL_INIT_VIDEO) == 0)
+        window = SDL_CreateWindow("PS4DL", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920, 1080, 0);
+    SDL_Surface* screen = window ? SDL_GetWindowSurface(window) : nullptr;
+    if (!screen) for (;;) sleep_ms(1000);   // never exit a PS4 app from main
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        std::printf("SDL_Init failed: %s\n", SDL_GetError());
-        idleForever();
+    SDL_Surface* bg = nullptr;
+    if (SDL_Surface* raw = SDL_LoadBMP("/app0/assets/background.bmp")) {
+        bg = SDL_ConvertSurface(raw, screen->format, 0);
+        SDL_FreeSurface(raw);
     }
-
-    SDL_Window* window = SDL_CreateWindow("PS4DL", SDL_WINDOWPOS_UNDEFINED,
-                                          SDL_WINDOWPOS_UNDEFINED, 1920, 1080, 0);
-    if (!window) {
-        std::printf("SDL_CreateWindow failed: %s\n", SDL_GetError());
-        idleForever();
-    }
+    const std::string ip = local_ip();
+    const std::string address = ip.empty() ? "" : "http://" + ip + ":8130";
+    const qr::Matrix code = address.empty() ? qr::Matrix() : qr::encode(address);
+    std::thread(serve_phone).detach();
 
     for (;;) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {}
-
-        SDL_Surface* screen = SDL_GetWindowSurface(window);
-        if (screen) {
-            SDL_FillRect(screen, nullptr, SDL_MapRGB(screen->format, 9, 13, 26));
-            // "PS4DL" is 29 cells wide and 7 high; this centres it.
-            const int scale = 40;
-            drawText(screen, "PS4DL", (screen->w - 29 * scale) / 2,
-                     (screen->h - 7 * scale) / 2, scale,
-                     SDL_MapRGB(screen->format, 46, 125, 255));
-            SDL_UpdateWindowSurface(window);
+        Progress p;
+        std::string status;
+        {
+            std::lock_guard<std::mutex> lock(g_phone.m);
+            p = g_phone.p;
+            status = g_phone.status;
         }
-        SDL_Delay(16);
+        if (bg) SDL_BlitScaled(bg, nullptr, screen, nullptr);
+        else fill(screen, 0, 0, 1920, 1080, 10, 60, 160);
+
+        panel(screen, 1465, 38, 210, 72);  text(screen, "SETTINGS", 1490, 60, 4);
+        panel(screen, 1695, 38, 185, 72);  text(screen, "HOME", 1740, 60, 4);
+
+        panel(screen, 42, 340, 265, 265);
+        fill(screen, 62, 360, 225, 225, 255, 255, 255);
+        if (code.size > 0) {
+            const int cell = 215 / (code.size + 2);
+            const int off = (225 - code.size * cell) / 2;
+            for (int y = 0; y < code.size; ++y)
+                for (int x = 0; x < code.size; ++x)
+                    if (code.at(x, y)) fill(screen, 62 + off + x * cell, 360 + off + y * cell, cell, cell, 0, 0, 0);
+        }
+        text(screen, address.empty() ? "NO NETWORK" : address, 42, 625, 4);
+
+        panel(screen, 332, 362, 795, 235);
+        fill(screen, 405, 390, 16, 30, 255, 255, 255);     // download arrow
+        for (int i = 0; i < 20; ++i) fill(screen, 393 + i, 420 + i, 40 - 2 * i, 1, 255, 255, 255);
+        fill(screen, 390, 446, 46, 7, 255, 255, 255);
+        text(screen, status, 490, 400, 7);
+
+        const double part = p.total ? std::min(1.0, static_cast<double>(p.done) / p.total) : 0.0;
+        fill(screen, 360, 475, 590, 40, 0, 120, 210);
+        fill(screen, 364, 479, 582, 32, 5, 20, 60);
+        fill(screen, 364, 479, static_cast<int>(582 * part), 32, 40, 220, 255);
+        text(screen, std::to_string(static_cast<int>(part * 100)) + "%", 980, 474, 6);
+        text(screen, human_size(p.done) + " / " + (p.total ? human_size(p.total) : std::string("--")), 365, 545, 4);
+        text(screen, "SPEED: " + human_size(static_cast<uint64_t>(p.speed)) + "/s", 815, 545, 3);
+
+        panel(screen, 40, 965, 1840, 90);
+        text(screen, "@PlayStationps4as", 655, 988, 6);
+
+        SDL_UpdateWindowSurface(window);
+        SDL_Delay(100);
     }
 }
 #endif
