@@ -9,6 +9,9 @@
 //  build:
 //      g++ -std=c++17 -O2 -Wall -Wextra -pthread main.cpp -o ps4dl
 //
+//  IMPORTANT: C++17 is required (std::filesystem). Build systems must pass
+//  -std=c++17; C++14 builds will fail before compiling this source.
+//
 //  run:
 //      ./ps4dl get <url|file> [target]        download, live screen
 //      ./ps4dl demo                           animated screen, no network
@@ -54,6 +57,10 @@
 #include <vector>
 #include <csignal>
 #include <mutex>
+
+#if __cplusplus < 201703L
+#error "XKPS4/ps4dl requires C++17 or newer. Add -std=c++17 to the compiler flags."
+#endif
 
 
 // ===================== util.hpp ====================================================
@@ -2513,7 +2520,8 @@ fs::path find_assets(const char* argv0) {
     std::error_code ec;
     std::vector<fs::path> candidates;
 
-    if (const char* env = std::getenv("PS4DL_ASSETS"); env && *env)
+    const char* env = std::getenv("PS4DL_ASSETS");
+    if (env && *env)
         candidates.emplace_back(env);
 
     if (argv0 && *argv0) {
