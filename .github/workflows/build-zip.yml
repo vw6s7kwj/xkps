@@ -20,10 +20,10 @@ jobs:
         run: unzip -q XKPS*fixed*.zip -d app
       - name: Toolchain
         run: |
-          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
+          curl -fL --retry 3 -o /tmp/oo.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
           mkdir -p /opt/oo
-          curl -sL "$URL" | tar xz -C /opt/oo
-          echo "OO_PS4_TOOLCHAIN=$(dirname "$(find /opt/oo -name link.x | head -n 1)")" >> "$GITHUB_ENV"
+          tar xzf /tmp/oo.tar.gz -C /opt/oo
+          echo "OO_PS4_TOOLCHAIN=/opt/oo/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
       - name: Build
         run: |
           export PATH=/usr/lib/llvm-18/bin:$OO_PS4_TOOLCHAIN/bin/linux:$PATH
