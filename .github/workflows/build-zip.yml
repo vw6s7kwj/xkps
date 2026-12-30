@@ -11,19 +11,21 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make unzip libssl1.1 libtinfo5
+          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common unzip python3 make libicu66 libssl1.1 libtinfo5
           wget -q https://apt.llvm.org/llvm.sh
           bash llvm.sh 18
           apt-get install -y lld-18 llvm-18
       - uses: actions/checkout@v4
       - name: Unzip
-        run: unzip -q XKPS*fixed*.zip -d app
+        run: unzip -q XKPS-source-v17.zip -d app
       - name: Toolchain
         run: |
-          curl -fL --retry 3 -o /tmp/oo.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          URL=$(curl -fsSL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/v0.5.4 | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
+          curl -fL --retry 3 -o /tmp/oo.tar.gz "$URL"
           mkdir -p /opt/oo
           tar xzf /tmp/oo.tar.gz -C /opt/oo
-          echo "OO_PS4_TOOLCHAIN=/opt/oo/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+          LINK=$(find /opt/oo -name link.x | head -n 1)
+          echo "OO_PS4_TOOLCHAIN=$(dirname "$LINK")" >> "$GITHUB_ENV"
       - name: Build
         run: |
           export PATH=/usr/lib/llvm-18/bin:$OO_PS4_TOOLCHAIN/bin/linux:$PATH
@@ -33,5 +35,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: XKPS-pkg
-          path: app/XKPS-1.00.pkg
+          path: app/XKPS-*.pkg
           if-no-files-found: error
