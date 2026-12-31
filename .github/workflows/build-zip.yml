@@ -1,5 +1,7 @@
-name: Build from ZIP
-on: workflow_dispatch
+name: Build XKPS PKG
+on:
+  push:
+  workflow_dispatch:
 jobs:
   pkg:
     runs-on: ubuntu-latest
@@ -11,41 +13,53 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common unzip git patch python3 make libicu66 libssl1.1 libtinfo5
+          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make build-essential git patch libssl1.1 libtinfo5
           wget -q https://apt.llvm.org/llvm.sh
           bash llvm.sh 18
-          apt-get install -y clang-18 lld-18 llvm-18
+          apt-get install -y lld-18 llvm-18
       - uses: actions/checkout@v4
-      - name: Unzip
-        run: unzip -q XKPS-source-v18.zip -d app
+      - name: Unpack source
+        run: |
+          Z=$(ls XKPS-source-v*.zip | sort -V | tail -n 1)
+          test -n "$Z" || { echo "no source zip in repo"; exit 1; }
+          echo "source: $Z"
+          rm -rf app
+          python3 -m zipfile -e "$Z" app
+          VER=$(sed -n 's/.*define PSDM_VERSION *"\([^"]*\)".*/\1/p' app/src/version.h)
+          echo "version: $VER"
+          echo "VER=$VER" >> "$GITHUB_ENV"
       - name: Daemon
+        working-directory: app
         run: |
           export PATH=/usr/lib/llvm-18/bin:$PATH
-          export LLVM_CONFIG=/usr/lib/llvm-18/bin/llvm-config
-          git clone https://github.com/ps4-payload-dev/sdk /tmp/sdk
-          cd /tmp/sdk
-          git checkout ec40489
-          patch -p1 < "$GITHUB_WORKSPACE/app/daemon/sdk-patches/ps4-payload-sdk-ps4dm.patch"
-          make DESTDIR=/opt/ps4sdk install
-          cd "$GITHUB_WORKSPACE/app/daemon/ps4dm-daemon"
-          make PS4_PAYLOAD_SDK=/opt/ps4sdk
-          test -s ps4dm-daemon.elf
-      - name: Toolchain
+          git clone https://github.com/ps4-payload-dev/sdk.git /tmp/sdk
+          git -C /tmp/sdk checkout ec40489
+          patch -d /tmp/sdk -p1 < "$PWD/daemon/sdk-patches/ps4-payload-sdk-ps4dm.patch"
+          make -C /tmp/sdk DESTDIR=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18 clean install
+          make -C daemon/ps4dm-daemon PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18
+          test -s daemon/ps4dm-daemon/ps4dm-daemon.elf
+      - name: OpenOrbis toolchain
         run: |
-          URL=$(curl -fsSL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/v0.5.4 | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
-          curl -fL --retry 3 -o /tmp/oo.tar.gz "$URL"
+          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
+          echo "toolchain: $URL"
           mkdir -p /opt/oo
-          tar xzf /tmp/oo.tar.gz -C /opt/oo
-          LINK=$(find /opt/oo -name link.x | head -n 1)
-          echo "OO_PS4_TOOLCHAIN=$(dirname "$LINK")" >> "$GITHUB_ENV"
+          curl -sL "$URL" | tar xz -C /opt/oo
+          TC=$(dirname "$(find /opt/oo -name link.x | head -n 1)")
+          echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
       - name: Build
+        working-directory: app
         run: |
           export PATH=/usr/lib/llvm-18/bin:$OO_PS4_TOOLCHAIN/bin/linux:$PATH
           chmod +x "$OO_PS4_TOOLCHAIN"/bin/linux/*
-          cd app
           sh tools/build-ps4.sh
+      - name: Check PKG
+        working-directory: app
+        run: |
+          test -f "XKPS-$VER.pkg"
+          "$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core" pkg_validate "XKPS-$VER.pkg"
+          sha256sum "XKPS-$VER.pkg"
       - uses: actions/upload-artifact@v4
         with:
-          name: XKPS-pkg
-          path: app/XKPS-*.pkg
+          name: XKPS-pkg-${{ env.VER }}
+          path: app/XKPS-${{ env.VER }}.pkg
           if-no-files-found: error
