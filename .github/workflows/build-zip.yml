@@ -13,10 +13,10 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make build-essential git patch libssl1.1 libtinfo5
+          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make build-essential git patch libssl1.1 libtinfo5 libicu66
           wget -q https://apt.llvm.org/llvm.sh
           bash llvm.sh 18
-          apt-get install -y lld-18 llvm-18
+          apt-get install -y clang-18 lld-18 llvm-18
       - uses: actions/checkout@v4
       - name: Unpack source
         run: |
@@ -32,15 +32,16 @@ jobs:
         working-directory: app
         run: |
           export PATH=/usr/lib/llvm-18/bin:$PATH
+          export LLVM_CONFIG=/usr/lib/llvm-18/bin/llvm-config
           git clone https://github.com/ps4-payload-dev/sdk.git /tmp/sdk
           git -C /tmp/sdk checkout ec40489
           patch -d /tmp/sdk -p1 < "$PWD/daemon/sdk-patches/ps4-payload-sdk-ps4dm.patch"
-          make -C /tmp/sdk DESTDIR=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18 clean install
-          make -C daemon/ps4dm-daemon PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18
+          make -C /tmp/sdk DESTDIR=/opt/ps4-payload-sdk clean install
+          make -C daemon/ps4dm-daemon PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk
           test -s daemon/ps4dm-daemon/ps4dm-daemon.elf
       - name: OpenOrbis toolchain
         run: |
-          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
+          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/v0.5.4 | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
           echo "toolchain: $URL"
           mkdir -p /opt/oo
           curl -sL "$URL" | tar xz -C /opt/oo
