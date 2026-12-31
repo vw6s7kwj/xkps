@@ -21,7 +21,7 @@ jobs:
       - name: Daemon
         run: |
           export PATH=/usr/lib/llvm-18/bin:$PATH
-          export LLVM_CONFIG=llvm-config-18
+          export LLVM_CONFIG=/usr/lib/llvm-18/bin/llvm-config
           git clone https://github.com/ps4-payload-dev/sdk /tmp/sdk
           cd /tmp/sdk
           git checkout ec40489
