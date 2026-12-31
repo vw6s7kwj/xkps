@@ -11,13 +11,25 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common unzip python3 make libicu66 libssl1.1 libtinfo5
+          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common unzip git patch python3 make libicu66 libssl1.1 libtinfo5
           wget -q https://apt.llvm.org/llvm.sh
           bash llvm.sh 18
-          apt-get install -y lld-18 llvm-18
+          apt-get install -y clang-18 lld-18 llvm-18
       - uses: actions/checkout@v4
       - name: Unzip
-        run: unzip -q XKPS-source-v17.zip -d app
+        run: unzip -q XKPS-source-v18.zip -d app
+      - name: Daemon
+        run: |
+          export PATH=/usr/lib/llvm-18/bin:$PATH
+          export LLVM_CONFIG=llvm-config-18
+          git clone https://github.com/ps4-payload-dev/sdk /tmp/sdk
+          cd /tmp/sdk
+          git checkout ec40489
+          patch -p1 < "$GITHUB_WORKSPACE/app/daemon/sdk-patches/ps4-payload-sdk-ps4dm.patch"
+          make DESTDIR=/opt/ps4sdk install
+          cd "$GITHUB_WORKSPACE/app/daemon/ps4dm-daemon"
+          make PS4_PAYLOAD_SDK=/opt/ps4sdk
+          test -s ps4dm-daemon.elf
       - name: Toolchain
         run: |
           URL=$(curl -fsSL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/v0.5.4 | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
