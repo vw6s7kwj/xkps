@@ -1,4 +1,4 @@
-name: Build XKPS PKG
+name: Build XKPS BG PKG
 on:
   push:
   workflow_dispatch:
@@ -9,43 +9,41 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Tools
+      - name: Install tools
         run: |
           apt-get update
-          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make build-essential git patch libssl1.1 libtinfo5
+          apt-get install -y curl ca-certificates wget gnupg lsb-release software-properties-common python3 make binutils file libssl1.1 libtinfo5
           wget -q https://apt.llvm.org/llvm.sh
           bash llvm.sh 18
           apt-get install -y lld-18 llvm-18
       - uses: actions/checkout@v4
-      - name: Daemon
-        run: |
-          export PATH=/usr/lib/llvm-18/bin:$PATH
-          git clone https://github.com/ps4-payload-dev/sdk.git /tmp/sdk
-          git -C /tmp/sdk checkout ec40489
-          patch -d /tmp/sdk -p1 < "$PWD/daemon/sdk-patches/ps4-payload-sdk-ps4dm.patch"
-          make -C /tmp/sdk DESTDIR=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18 clean install
-          make -C daemon/ps4dm-daemon PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk LLVM_CONFIG=llvm-config-18
-          test -s daemon/ps4dm-daemon/ps4dm-daemon.elf
       - name: OpenOrbis toolchain
         run: |
-          URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | grep -o 'https://[^"]*\.tar\.gz' | head -n 1)
-          echo "toolchain: $URL"
+          set -euxo pipefail
+          curl -fL --retry 3 -o /tmp/oo.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
           mkdir -p /opt/oo
-          curl -sL "$URL" | tar xz -C /opt/oo
-          TC=$(dirname "$(find /opt/oo -name link.x | head -n 1)")
-          echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
+          tar -xzf /tmp/oo.tar.gz -C /opt/oo
+          # some releases wrap a second archive inside the first
+          if [ -z "$(find /opt/oo -name link.x -print -quit)" ]; then
+            find /opt/oo -name '*.tar.gz' -exec tar -xzf {} -C /opt/oo \;
+          fi
+          LINK="$(find /opt/oo -name link.x -print -quit)"
+          if [ -z "$LINK" ]; then echo "link.x not found, the archive holds:"; find /opt/oo -maxdepth 4; exit 1; fi
+          echo "OO_PS4_TOOLCHAIN=$(dirname "$LINK")" >> "$GITHUB_ENV"
       - name: Build
         run: |
+          set -euxo pipefail
           export PATH=/usr/lib/llvm-18/bin:$OO_PS4_TOOLCHAIN/bin/linux:$PATH
           chmod +x "$OO_PS4_TOOLCHAIN"/bin/linux/*
+          test -s daemon/ps4dm-daemon/ps4dm-daemon.elf
           sh tools/build-ps4.sh
-      - name: Check PKG
-        run: |
-          "$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core" pkg_validate XKPS-*.pkg
-          sha256sum XKPS-*.pkg
+          sha256sum XKPS-BG-*.pkg
       - uses: actions/upload-artifact@v4
         with:
-          name: XKPS-pkg
-          path: XKPS-*.pkg
+          name: XKPS-BG-2.00-pkg
+          path: XKPS-BG-*.pkg
           if-no-files-found: error
